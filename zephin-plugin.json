@@ -1,0 +1,180 @@
+{
+  "api_version": 1,
+  "id": "com.zephin.screenshot",
+  "name": "截图",
+  "description": "截图 / 录屏 / 滚动长截图：自动框选、标注、复制保存固定、MP4/GIF 录屏、自动滚动拼接。",
+  "version": "1.2.3",
+  "min_host_version": "0.1.0",
+  "author": {
+    "name": "Zephin",
+    "github": "zzp1o3"
+  },
+  "repo": "https://github.com/zzp1o3/zephin-plugin-screenshot",
+  "license": "MIT",
+  "icon": "",
+  "runtime": {
+    "kind": "native",
+    "entry": "plugin.exe",
+    "args": []
+  },
+  "permissions": [
+    "storage",
+    "clipboard.write",
+    "fs.write",
+    "hotkeys",
+    "process.exec"
+  ],
+  "contributes": {
+    "pages": [
+      {
+        "id": "main",
+        "title": "截图",
+        "icon": "screenshot",
+        "settings": [
+          {
+            "type": "text",
+            "key": "save_dir",
+            "label": "保存目录",
+            "default": "",
+            "placeholder": "留空 = 图片\\Screenshots"
+          },
+          {
+            "type": "switch",
+            "key": "auto_save",
+            "label": "复制时自动保存",
+            "default": false
+          },
+          {
+            "type": "slider",
+            "key": "delay_sec",
+            "label": "截图延迟",
+            "min": 0,
+            "max": 10,
+            "step": 1,
+            "default": 0,
+            "suffix": "s"
+          },
+          {
+            "type": "select",
+            "key": "smart_mode",
+            "label": "自动选区",
+            "options": [
+              [
+                "window_sub_element",
+                "元素 + 窗口"
+              ],
+              [
+                "window",
+                "仅窗口"
+              ],
+              [
+                "disabled",
+                "关闭"
+              ]
+            ],
+            "default": "window_sub_element"
+          },
+          {
+            "type": "select",
+            "key": "rec_format",
+            "label": "录屏格式",
+            "options": [
+              [
+                "mp4",
+                "MP4"
+              ],
+              [
+                "gif",
+                "GIF"
+              ]
+            ],
+            "default": "mp4"
+          },
+          {
+            "type": "slider",
+            "key": "rec_fps",
+            "label": "录屏帧率",
+            "hint": "建议 30 fps；GIF 固定 12 fps",
+            "min": 15,
+            "max": 60,
+            "step": 5,
+            "default": 30,
+            "suffix": "fps"
+          },
+          {
+            "type": "slider",
+            "key": "rec_countdown",
+            "label": "录屏倒计时",
+            "min": 0,
+            "max": 5,
+            "step": 1,
+            "default": 3,
+            "suffix": "s"
+          },
+          {
+            "type": "switch",
+            "key": "rec_mouse",
+            "label": "录制鼠标指针",
+            "default": true
+          },
+          {
+            "type": "select",
+            "key": "rec_audio",
+            "label": "录屏音频",
+            "options": [
+              [
+                "none",
+                "不录制"
+              ],
+              [
+                "system",
+                "仅系统声音"
+              ],
+              [
+                "mic",
+                "仅麦克风"
+              ],
+              [
+                "both",
+                "系统声音 + 麦克风"
+              ]
+            ],
+            "default": "none"
+          },
+          {
+            "type": "slider",
+            "key": "scroll_interval_ms",
+            "label": "滚动截图间隔",
+            "min": 120,
+            "max": 1000,
+            "step": 20,
+            "default": 380,
+            "suffix": "ms"
+          }
+        ]
+      }
+    ],
+    "commands": [
+      {
+        "id": "capture",
+        "title": "区域/窗口截图",
+        "default_hotkey": "Ctrl+Alt+S"
+      },
+      {
+        "id": "capture_fullscreen",
+        "title": "整屏截图",
+        "default_hotkey": "Ctrl+Alt+F"
+      },
+      {
+        "id": "record",
+        "title": "区域/窗口录屏",
+        "default_hotkey": "Ctrl+Alt+R"
+      },
+      {
+        "id": "scroll_capture",
+        "title": "滚动长截图",
+        "default_hotkey": "Ctrl+Alt+L"
+      }
+    ]
+  }
+}

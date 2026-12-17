@@ -1,0 +1,276 @@
+//! 标注图形模型与 egui 绘制（预览与导出共用同一套渲染）。
+
+use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Stroke, StrokeKind};
+use image::RgbaImage;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tool {
+    Move,
+    Rect,
+    Ellipse,
+    Arrow,
+    Line,
+    Pen,
+    Highlight,
+    Mosaic,
+    Text,
+    Number,
+    Eraser,
+}
+
+impl Tool {
+    pub const ALL: [Tool; 11] = [
+        Tool::Move,
+        Tool::Rect,
+        Tool::Ellipse,
+        Tool::Arrow,
+        Tool::Line,
+        Tool::Pen,
+        Tool::Highlight,
+        Tool::Mosaic,
+        Tool::Text,
+        Tool::Number,
+        Tool::Eraser,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Tool::Move => "移动",
+            Tool::Rect => "矩形",
+            Tool::Ellipse => "椭圆",
+            Tool::Arrow => "箭头",
+            Tool::Line => "直线",
+            Tool::Pen => "画笔",
+            Tool::Highlight => "高亮",
+            Tool::Mosaic => "马赛克",
+            Tool::Text => "文字",
+            Tool::Number => "序号",
+            Tool::Eraser => "橡皮",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            Tool::Move => "V",
+            Tool::Rect => "R",
+            Tool::Ellipse => "O",
+            Tool::Arrow => "A",
+            Tool::Line => "L",
+            Tool::Pen => "B",
+            Tool::Highlight => "H",
+            Tool::Mosaic => "M",
+            Tool::Text => "T",
+            Tool::Number => "N",
+            Tool::Eraser => "E",
+        }
+    }
+
+    /// 是否依赖已在进行的拖拽绘制。
+    pub fn is_draggable(self) -> bool {
+        matches!(
+            self,
+            Tool::Rect
+                | Tool::Ellipse
+                | Tool::Arrow
+                | Tool::Line
+                | Tool::Pen
+                | Tool::Highlight
+                | Tool::Mosaic
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Shape {
+    Rect { a: Pos2, b: Pos2 },
+    Ellipse { a: Pos2, b: Pos2 },
+    Arrow { a: Pos2, b: Pos2 },
+    Line { a: Pos2, b: Pos2 },
+    Pen { points: Vec<Pos2> },
+    Highlight { a: Pos2, b: Pos2 },
+    Mosaic { a: Pos2, b: Pos2 },
+    Text { pos: Pos2, text: String },
+    Number { pos: Pos2, n: u32 },
+}
+
+#[derive(Debug, Clone)]
+pub struct Annotation {
+    pub shape: Shape,
+    pub color: Color32,
+    pub width: f32,
+    pub font_size: f32,
+}
+
+impl Annotation {
+    pub fn bounds(&self, painter: &egui::Painter) -> Rect {
+        let pad = self.width.max(2.0) * 0.5 + 2.0;
+        match &self.shape {
+            Shape::Rect { a, b }
+            | Shape::Ellipse { a, b }
+            | Shape::Arrow { a, b }
+            | Shape::Line { a, b }
+            | Shape::Highlight { a, b }
+            | Shape::Mosaic { a, b } => Rect::from_two_pos(*a, *b).expand(pad),
+            Shape::Pen { points } => {
+                let mut min = Pos2::new(f32::INFINITY, f32::INFINITY);
+                let mut max = Pos2::new(f32::NEG_INFINITY, f32::NEG_INFINITY);
+                for p in points {
+                    min.x = min.x.min(p.x);
+                    min.y = min.y.min(p.y);
+                    max.x = max.x.max(p.x);
+                    max.y = max.y.max(p.y);
+                }
+                if points.is_empty() {
+                    Rect::NOTHING
+                } else {
+                    Rect::from_min_max(min, max).expand(pad)
+                }
+            }
+            Shape::Text { pos, text } => {
+                let galley = painter.layout_no_wrap(
+                    text.clone(),
+                    FontId::proportional(self.font_size.max(10.0)),
+                    self.color,
+                );
+                Rect::from_min_size(*pos, galley.size()).expand(4.0)
+            }
+            Shape::Number { pos, .. } => {
+                let r = number_radius(self.font_size);
+                Rect::from_center_size(*pos, egui::vec2(r * 2.0, r * 2.0)).expand(2.0)
+            }
+        }
+    }
+
+    pub fn paint(&self, painter: &egui::Painter, base: &RgbaImage, win_rect: Rect) {
+        let stroke = Stroke::new(self.width.max(1.0), self.color);
+        match &self.shape {
+            Shape::Rect { a, b } => {
+                let rect = Rect::from_two_pos(*a, *b);
+                painter.rect_stroke(
+                    rect,
+                    egui::CornerRadius::ZERO,
+                    stroke,
+                    StrokeKind::Middle,
+                );
+            }
+            Shape::Ellipse { a, b } => {
+                let rect = Rect::from_two_pos(*a, *b);
+                let center = rect.center();
+                let rx = (rect.width() * 0.5).max(0.5);
+                let ry = (rect.height() * 0.5).max(0.5);
+                let mut pts = Vec::with_capacity(65);
+                for i in 0..=64 {
+                    let t = i as f32 / 64.0 * std::f32::consts::TAU;
+                    pts.push(Pos2::new(center.x + rx * t.cos(), center.y + ry * t.sin()));
+                }
+                painter.add(egui::Shape::line(pts, stroke));
+            }
+            Shape::Arrow { a, b } => {
+                let delta = *b - *a;
+                let len = delta.length();
+                if len < 1.0 {
+                    return;
+                }
+                let dir = delta / len;
+                let head = (self.width * 4.0).max(14.0).min(len);
+                let base = *b - dir * head;
+                let perp = egui::vec2(-dir.y, dir.x);
+                let left = base + perp * head * 0.5;
+                let right = base - perp * head * 0.5;
+                painter.line_segment([*a, base], stroke);
+                painter.add(egui::Shape::convex_polygon(
+                    vec![*b, left, right],
+                    self.color,
+                    Stroke::NONE,
+                ));
+            }
+            Shape::Line { a, b } => {
+                painter.line_segment([*a, *b], stroke);
+            }
+            Shape::Pen { points } => {
+                if points.len() >= 2 {
+                    painter.add(egui::Shape::line(points.clone(), stroke));
+                } else if let Some(p) = points.first() {
+                    painter.circle_filled(*p, self.width * 0.5, self.color);
+                }
+            }
+            Shape::Highlight { a, b } => {
+                let rect = Rect::from_two_pos(*a, *b);
+                let fill = Color32::from_rgba_unmultiplied(
+                    self.color.r(),
+                    self.color.g(),
+                    self.color.b(),
+                    88,
+                );
+                painter.rect_filled(rect, egui::CornerRadius::same(2), fill);
+            }
+            Shape::Mosaic { a, b } => {
+                paint_mosaic(painter, base, win_rect, Rect::from_two_pos(*a, *b));
+            }
+            Shape::Text { pos, text } => {
+                painter.text(
+                    *pos,
+                    Align2::LEFT_TOP,
+                    text,
+                    FontId::proportional(self.font_size.max(10.0)),
+                    self.color,
+                );
+            }
+            Shape::Number { pos, n } => {
+                let r = number_radius(self.font_size);
+                painter.circle_filled(*pos, r, self.color);
+                painter.text(
+                    *pos,
+                    Align2::CENTER_CENTER,
+                    n.to_string(),
+                    FontId::proportional((self.font_size * 0.9).max(10.0)),
+                    Color32::WHITE,
+                );
+            }
+        }
+    }
+}
+
+pub fn number_radius(font_size: f32) -> f32 {
+    (font_size * 0.78).max(11.0)
+}
+
+/// 马赛克：按逻辑网格采样原图像素并铺色块（预览与导出截图一致）。
+fn paint_mosaic(painter: &egui::Painter, base: &RgbaImage, win_rect: Rect, rect: Rect) {
+    let rect = rect.intersect(win_rect);
+    if rect.width() < 1.0 || rect.height() < 1.0 || win_rect.width() <= 0.0 || win_rect.height() <= 0.0 {
+        return;
+    }
+    let mut block = 14.0_f32;
+    block = block.max(rect.width() / 180.0).max(rect.height() / 120.0);
+    let (iw, ih) = base.dimensions();
+    if iw == 0 || ih == 0 {
+        return;
+    }
+    let to_px = |p: Pos2| -> (u32, u32) {
+        let nx = ((p.x - win_rect.min.x) / win_rect.width()).clamp(0.0, 0.9999);
+        let ny = ((p.y - win_rect.min.y) / win_rect.height()).clamp(0.0, 0.9999);
+        (
+            ((nx * iw as f32) as u32).min(iw - 1),
+            ((ny * ih as f32) as u32).min(ih - 1),
+        )
+    };
+    let mut y = rect.top();
+    while y < rect.bottom() {
+        let mut x = rect.left();
+        while x < rect.right() {
+            let cx = (x + block * 0.5).min(rect.right());
+            let cy = (y + block * 0.5).min(rect.bottom());
+            let (px, py) = to_px(Pos2::new(cx, cy));
+            let p = base.get_pixel(px, py);
+            let color = Color32::from_rgba_unmultiplied(p[0], p[1], p[2], 255);
+            let cell = Rect::from_min_max(
+                Pos2::new(x, y),
+                Pos2::new((x + block).min(rect.right()), (y + block).min(rect.bottom())),
+            );
+            painter.rect_filled(cell, egui::CornerRadius::ZERO, color);
+            x += block;
+        }
+        y += block;
+    }
+}

@@ -1,0 +1,20 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/zephin-core",
+    "crates/zephin-capture",
+    "crates/zephin-ui",
+    "plugins-src/screenshot",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
