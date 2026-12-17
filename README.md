@@ -1,7 +1,7 @@
 # 截图（Zephin 插件）
 
-- 插件 ID：`com.zephin.screenshot` · 版本：`1.2.3`
-- 从 Zephin 安装：在「插件市场 → 社区下载」粘贴 `https://github.com/zzp1o3/zephin-plugin-screenshot`，或下载本仓库 Latest Release 的 `zephin-plugin-screenshot-1.2.3-windows-x64.zip` 离线安装。
+- 插件 ID：`com.zephin.screenshot` · 版本：`1.2.4`
+- 从 Zephin 安装：在「插件市场」输入 `https://github.com/zzp1o3/zephin-plugin-screenshot`，或下载本仓库 Latest Release 的 `zephin-plugin-screenshot-1.2.4-windows-x64.zip` 离线安装。
 
 - **截图**：区域/窗口/整屏、延迟、智能自动框选（UI Automation 元素 + 窗口，滚轮切换，Tab 切换元素/窗口模式）、标注（11 种工具 + 放大镜取色 + 撤销重做）、复制/保存/固定
 - **录屏**：区域 / 窗口（跟随窗口边框）/ 整屏，MP4 或 GIF，倒计时、暂停/继续/停止控制条与录制区域边框（不录入画面），录制中再按快捷键停止；

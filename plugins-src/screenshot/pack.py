@@ -5,7 +5,7 @@ import zipfile
 root = pathlib.Path(__file__).resolve().parent
 repo = root.parent.parent
 exe = repo / "target" / "release" / "zephin-plugin-screenshot.exe"
-out = repo / "assets" / "plugins" / "screenshot-1.2.3.zip"
+out = repo / "assets" / "plugins" / "screenshot-1.2.4.zip"
 out.parent.mkdir(parents=True, exist_ok=True)
 pkg = root / "package"
 with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:

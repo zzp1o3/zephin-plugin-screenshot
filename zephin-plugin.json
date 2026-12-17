@@ -3,7 +3,7 @@
   "id": "com.zephin.screenshot",
   "name": "截图",
   "description": "截图 / 录屏 / 滚动长截图：自动框选、标注、复制保存固定、MP4/GIF 录屏、自动滚动拼接。",
-  "version": "1.2.3",
+  "version": "1.2.4",
   "min_host_version": "0.1.0",
   "author": {
     "name": "Zephin",
@@ -24,7 +24,23 @@
     "hotkeys",
     "process.exec"
   ],
+  "requires": [
+    {
+      "kind": "external_tool",
+      "id": "ffmpeg",
+      "optional": true,
+      "reason": "录屏 MP4/GIF 编码"
+    }
+  ],
   "contributes": {
+    "quick_access": [
+      {
+        "id": "screenshot",
+        "title": "截图",
+        "icon": "screenshot",
+        "command": "capture"
+      }
+    ],
     "pages": [
       {
         "id": "main",
