@@ -400,9 +400,17 @@ fn job_active_processes(job: windows::Win32::Foundation::HANDLE) -> u32 {
     if ok { info.ActiveProcesses } else { 0 }
 }
 
+/// 常驻预热的截图覆盖层进程：窗口/GL/字体初始化一次，之后每张截图只发一行命令，
+/// 处理完回到 cloak 待机（PixPin 常驻遮罩窗口的同款思路）。
+struct WarmProc {
+    child: Child,
+    stdin: Option<std::process::ChildStdin>,
+}
+
 struct Runner {
     settings: Settings,
     children: Vec<Child>,
+    warm: Option<WarmProc>,
     #[cfg(windows)]
     job: Option<windows::Win32::Foundation::HANDLE>,
 }
@@ -423,6 +431,7 @@ impl Runner {
         Self {
             settings: Settings::default(),
             children: Vec::new(),
+            warm: None,
             #[cfg(windows)]
             job: create_kill_job(),
         }
@@ -434,9 +443,19 @@ impl Runner {
             Ok(None) => true,
             Err(_) => false,
         });
+        if let Some(w) = self.warm.as_mut() {
+            if matches!(w.child.try_wait(), Ok(Some(_)) | Err(_)) {
+                self.warm = None;
+            }
+        }
     }
 
     fn kill_children(&mut self) {
+        if let Some(mut w) = self.warm.take() {
+            drop(w.stdin.take());
+            let _ = w.child.kill();
+            let _ = w.child.wait();
+        }
         #[cfg(windows)]
         if let Some(job) = self.job.take() {
             // 子进程（含 overlay 再拉起的 --record/--scroll/--pin/ffmpeg）都在同一 Job 里，
@@ -465,6 +484,95 @@ impl Runner {
         self.children.clear();
     }
 
+    fn shot_cfg_json(&self) -> Result<String, String> {
+        let cfg = self.settings.shot_config();
+        serde_json::to_string(&json!({
+            "save_dir": cfg.save_dir,
+            "auto_save": cfg.auto_save,
+            "delay_secs": cfg.delay_secs,
+            "data_dir": cfg.data_dir,
+            "record_fps": cfg.record_fps,
+            "record_format": cfg.record_format,
+            "record_countdown": cfg.record_countdown,
+            "record_mouse": cfg.record_mouse,
+            "record_audio": cfg.record_audio,
+            "smart_mode": cfg.smart_mode,
+            "scroll_interval_ms": cfg.scroll_interval_ms,
+        }))
+        .map_err(|e| e.to_string())
+    }
+
+    fn spawn_warm(&mut self) -> bool {
+        let Ok(exe) = std::env::current_exe() else {
+            return false;
+        };
+        let Ok(cfg_json) = self.shot_cfg_json() else {
+            return false;
+        };
+        let mut cmd = Command::new(exe);
+        cmd.arg("--overlay")
+            .arg("region")
+            .arg("--warm")
+            .env("ZEPHIN_SHOT_CFG", cfg_json)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let Ok(mut child) = cmd.spawn() else {
+            return false;
+        };
+        #[cfg(windows)]
+        if let Some(job) = self.job {
+            if !assign_child_to_job(job, &child) {
+                eprintln!("Zephin 截图: 无法将预热进程加入作业对象");
+            }
+        }
+        let stdin = child.stdin.take();
+        self.warm = Some(WarmProc { child, stdin });
+        true
+    }
+
+    fn ensure_warm(&mut self) {
+        self.poll_children();
+        if self.warm.is_none() {
+            self.spawn_warm();
+        }
+    }
+
+    fn kill_warm(&mut self) {
+        if let Some(mut w) = self.warm.take() {
+            drop(w.stdin.take());
+            let _ = w.child.kill();
+            let _ = w.child.wait();
+        }
+    }
+
+    /// 把一次截图任务交给常驻预热进程；失败返回 false（调用方回退冷启动）。
+    fn warm_shot(&mut self, mode: &str) -> bool {
+        self.ensure_warm();
+        let Some(w) = self.warm.as_mut() else {
+            return false;
+        };
+        let line = format!("shot {mode}\n");
+        let ok = match w.stdin.as_mut() {
+            Some(si) => si
+                .write_all(line.as_bytes())
+                .and_then(|_| si.flush())
+                .is_ok(),
+            None => false,
+        };
+        if !ok {
+            self.kill_warm();
+            return false;
+        }
+        true
+    }
+
     fn spawn_overlay(&mut self, mode: &str) -> Result<String, String> {
         self.poll_children();
         if !self.children.is_empty() {
@@ -479,21 +587,7 @@ impl Runner {
             return Ok("滚动截图已在进行中".into());
         }
         let exe = std::env::current_exe().map_err(|e| format!("获取插件路径失败: {e}"))?;
-        let cfg = self.settings.shot_config();
-        let cfg_json = serde_json::to_string(&json!({
-            "save_dir": cfg.save_dir,
-            "auto_save": cfg.auto_save,
-            "delay_secs": cfg.delay_secs,
-            "data_dir": cfg.data_dir,
-            "record_fps": cfg.record_fps,
-            "record_format": cfg.record_format,
-            "record_countdown": cfg.record_countdown,
-            "record_mouse": cfg.record_mouse,
-            "record_audio": cfg.record_audio,
-            "smart_mode": cfg.smart_mode,
-            "scroll_interval_ms": cfg.scroll_interval_ms,
-        }))
-        .map_err(|e| e.to_string())?;
+        let cfg_json = self.shot_cfg_json()?;
         let mut cmd = Command::new(exe);
         cmd.arg("--overlay")
             .arg(mode)
@@ -525,14 +619,32 @@ impl Runner {
 
     fn invoke(&mut self, command: &str) -> Value {
         match command {
-            "capture" => match self.spawn_overlay("region") {
-                Ok(message) => json!({ "ok": true, "message": message }),
-                Err(err) => json!({ "ok": false, "message": err }),
-            },
-            "capture_fullscreen" => match self.spawn_overlay("fullscreen") {
-                Ok(message) => json!({ "ok": true, "message": message }),
-                Err(err) => json!({ "ok": false, "message": err }),
-            },
+            "capture" => {
+                self.poll_children();
+                if !self.children.is_empty() {
+                    json!({ "ok": true, "message": "截图窗口已打开" })
+                } else if self.warm_shot("region") {
+                    json!({ "ok": true, "message": "截图已启动，拖动选择区域" })
+                } else {
+                    match self.spawn_overlay("region") {
+                        Ok(message) => json!({ "ok": true, "message": message }),
+                        Err(err) => json!({ "ok": false, "message": err }),
+                    }
+                }
+            }
+            "capture_fullscreen" => {
+                self.poll_children();
+                if !self.children.is_empty() {
+                    json!({ "ok": true, "message": "截图窗口已打开" })
+                } else if self.warm_shot("fullscreen") {
+                    json!({ "ok": true, "message": "整屏截图已启动" })
+                } else {
+                    match self.spawn_overlay("fullscreen") {
+                        Ok(message) => json!({ "ok": true, "message": message }),
+                        Err(err) => json!({ "ok": false, "message": err }),
+                    }
+                }
+            }
             "record" => match self.spawn_overlay("record") {
                 Ok(message) => json!({ "ok": true, "message": message }),
                 Err(err) => json!({ "ok": false, "message": err }),
@@ -613,6 +725,8 @@ fn run_server() -> i32 {
                             runner.settings = Settings::from_value(settings);
                             runner.settings.data_dir = data_dir;
                         }
+                        // 预热常驻截图覆盖层：热键到达时窗口已就绪，只需刷新内容并显形。
+                        runner.ensure_warm();
                         if has_id {
                             respond_result(
                                 &id,
@@ -626,6 +740,7 @@ fn run_server() -> i32 {
                         }
                     }
                     "activate" => {
+                        runner.ensure_warm();
                         if has_id {
                             respond_result(&id, json!({ "ok": true }));
                         }
@@ -642,6 +757,9 @@ fn run_server() -> i32 {
                             runner.settings = Settings::from_value(settings);
                             runner.settings.data_dir = data_dir;
                         }
+                        // 设置（截图 cfg、smart_mode 等）变了：重启预热进程让它用新配置
+                        runner.kill_warm();
+                        runner.ensure_warm();
                         if has_id {
                             respond_result(&id, json!({ "ok": true }));
                         }
@@ -702,7 +820,10 @@ fn main() {
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(String::as_str) {
-        Some("--overlay") => overlay::run_overlay(args.get(1).map(String::as_str).unwrap_or("region")),
+        Some("--overlay") => overlay::run_overlay(
+            args.get(1).map(String::as_str).unwrap_or("region"),
+            args.iter().any(|a| a == "--warm"),
+        ),
         Some("--pin") => pin::run_pin(&args[1..]),
         Some("--record") => recorder::run_record(&args[1..]),
         Some("--scroll") => scrollwin::run_scroll(&args[1..]),

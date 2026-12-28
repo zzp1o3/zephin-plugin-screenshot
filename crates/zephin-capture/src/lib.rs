@@ -214,19 +214,17 @@ fn read_frame(
         .map_err(|e| format!("Map: {e}"))?;
     let mut rgba = vec![0u8; width as usize * height as usize * 4];
     {
-        let src_base = mapped.pData as *const u8;
-        let row_pitch = mapped.RowPitch as usize;
+        let src_base = mapped.pData as *const u32;
+        let dst = rgba.as_mut_ptr() as *mut u32;
+        let row_pitch_u32 = mapped.RowPitch as usize / 4;
+        // 按 u32 整像素重排 BGRA → RGBA 并强制不透明 alpha，比逐字节快数倍
         for y in 0..height as usize {
-            let src_row = unsafe {
-                std::slice::from_raw_parts(src_base.add(y * row_pitch), width as usize * 4)
-            };
-            let dst_row =
-                &mut rgba[y * width as usize * 4..(y + 1) * width as usize * 4];
-            for (src, dst) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
-                dst[0] = src[2];
-                dst[1] = src[1];
-                dst[2] = src[0];
-                dst[3] = 255;
+            let src_row = unsafe { src_base.add(y * row_pitch_u32) };
+            let dst_row = unsafe { dst.add(y * width as usize) };
+            for x in 0..width as usize {
+                let v = unsafe { *src_row.add(x) };
+                let out = ((v & 0xFF) << 16) | (v & 0xFF00) | ((v >> 16) & 0xFF) | 0xFF00_0000;
+                unsafe { *dst_row.add(x) = out };
             }
         }
     }
@@ -278,5 +276,377 @@ pub fn capture_monitor_under_cursor() -> Result<CapturedMonitor, String> {
             height,
             rgba,
         })
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// 常驻预热捕获会话：提前建好 D3D11 设备、WGC 帧池与会话并保持运行，
+// 截图时只取现成一帧（对应 PixPin 的 prepareCapture 预热思路），
+// 把每次抓屏的建会话/首帧等待开销省掉。
+// ---------------------------------------------------------------------------
+
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::Sender;
+use std::sync::Arc;
+use std::thread;
+
+use windows::core::BOOL;
+use windows::Win32::Foundation::{LPARAM, RECT};
+use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC};
+
+unsafe extern "system" fn warm_enum_monitor_proc(
+    hmon: HMONITOR,
+    _hdc: HDC,
+    _rect: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    let list = unsafe { &mut *(lparam.0 as *mut Vec<isize>) };
+    list.push(hmon.0 as isize);
+    BOOL(1)
+}
+
+struct WarmWorker {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    pool: Direct3D11CaptureFramePool,
+    _session: windows::Graphics::Capture::GraphicsCaptureSession,
+    _item: GraphicsCaptureItem,
+    frames_rx: mpsc::Receiver<()>,
+    width: u32,
+    height: u32,
+}
+
+impl WarmWorker {
+    fn new(hmon: HMONITOR, width: u32, height: u32) -> Result<Self, String> {
+        unsafe {
+            let mut device: Option<ID3D11Device> = None;
+            let mut context: Option<ID3D11DeviceContext> = None;
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+            .map_err(|e| format!("D3D11CreateDevice: {e}"))?;
+            let device = device.ok_or_else(|| "D3D11 设备为空".to_string())?;
+            let context = context.ok_or_else(|| "D3D11 上下文为空".to_string())?;
+            let dxgi_device: IDXGIDevice = device
+                .cast()
+                .map_err(|e| format!("IDXGIDevice: {e}"))?;
+            let inspectable = CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device)
+                .map_err(|e| format!("CreateDirect3D11DeviceFromDXGIDevice: {e}"))?;
+            let rt_device: IDirect3DDevice = inspectable
+                .cast()
+                .map_err(|e| format!("IDirect3DDevice: {e}"))?;
+            let interop: IGraphicsCaptureItemInterop =
+                windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+                    .map_err(|e| format!("IGraphicsCaptureItemInterop: {e}"))?;
+            let item: GraphicsCaptureItem = interop
+                .CreateForMonitor(hmon)
+                .map_err(|e| format!("CreateForMonitor: {e}"))?;
+            let size = item.Size().map_err(|e| format!("item.Size: {e}"))?;
+            let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+                &rt_device,
+                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                2,
+                size,
+            )
+            .map_err(|e| format!("CreateFreeThreaded: {e}"))?;
+            let (tx, rx) = mpsc::channel::<()>();
+            let handler =
+                TypedEventHandler::<Direct3D11CaptureFramePool, windows::core::IInspectable>::new(
+                    move |_pool, _| {
+                        let _ = tx.send(());
+                        Ok(())
+                    },
+                );
+            let _token = pool
+                .FrameArrived(&handler)
+                .map_err(|e| format!("FrameArrived: {e}"))?;
+            let session = pool
+                .CreateCaptureSession(&item)
+                .map_err(|e| format!("CreateCaptureSession: {e}"))?;
+            // Win10 不支持关边框 → 失败则放弃预热，调用方回退单次抓取
+            session
+                .SetIsBorderRequired(false)
+                .map_err(|e| format!("SetIsBorderRequired: {e}"))?;
+            let _ = session.SetIsCursorCaptureEnabled(false);
+            session
+                .StartCapture()
+                .map_err(|e| format!("StartCapture: {e}"))?;
+            Ok(Self {
+                device,
+                context,
+                pool,
+                _session: session,
+                _item: item,
+                frames_rx: rx,
+                width,
+                height,
+            })
+        }
+    }
+
+    /// 丢掉帧池里积压的旧帧，返回最新一帧（没有则 None）。
+    fn take_latest(&self) -> Option<windows::Graphics::Capture::Direct3D11CaptureFrame> {
+        let mut latest = None;
+        loop {
+            match unsafe { self.pool.TryGetNextFrame() } {
+                Ok(f) => {
+                    if let Some(old) = latest.replace(f) {
+                        drop(old);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        latest
+    }
+
+    fn grab(&mut self) -> Result<Vec<u8>, String> {
+        // 丢弃旧帧与积压的到达通知，直接取最新现成帧；没有就等下一帧（最长 ~120ms）
+        while self.frames_rx.try_recv().is_ok() {}
+        let deadline = Instant::now() + Duration::from_millis(120);
+        let frame = loop {
+            if let Some(f) = self.take_latest() {
+                break f;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("WGC 等待帧超时".to_string());
+            }
+            match self.frames_rx.recv_timeout(remaining) {
+                Ok(()) => {}
+                Err(_) => return Err("WGC 等待帧超时".to_string()),
+            }
+        };
+        // 用 take_latest 的最后一帧（上面取到的可能就是最旧积压，重新取最新）
+        let frame = match self.take_latest() {
+            Some(newer) => newer,
+            None => frame,
+        };
+        let result = self.read_frame(&frame);
+        let _ = frame.Close();
+        result
+    }
+
+    fn read_frame(
+        &self,
+        frame: &windows::Graphics::Capture::Direct3D11CaptureFrame,
+    ) -> Result<Vec<u8>, String> {
+        let width = self.width;
+        let height = self.height;
+        let surface = frame.Surface().map_err(|e| format!("Surface: {e}"))?;
+        let access: IDirect3DDxgiInterfaceAccess = surface
+            .cast()
+            .map_err(|e| format!("IDirect3DDxgiInterfaceAccess: {e}"))?;
+        let source: ID3D11Texture2D = unsafe { access.GetInterface() }
+            .map_err(|e| format!("GetInterface<ID3D11Texture2D>: {e}"))?;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { source.GetDesc(&mut desc) };
+        if desc.Width < width || desc.Height < height {
+            return Err(format!(
+                "WGC 帧尺寸过小：{}x{} < {width}x{height}",
+                desc.Width, desc.Height
+            ));
+        }
+        let staging_desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: desc.Format,
+            SampleDesc: desc.SampleDesc,
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut staging: Option<ID3D11Texture2D> = None;
+        unsafe { self.device.CreateTexture2D(&staging_desc, None, Some(&mut staging)) }
+            .map_err(|e| format!("CreateTexture2D(staging): {e}"))?;
+        let staging = staging.ok_or_else(|| "staging 纹理为空".to_string())?;
+        let region = D3D11_BOX {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+            front: 0,
+            back: 1,
+        };
+        unsafe {
+            self.context
+                .CopySubresourceRegion(&staging, 0, 0, 0, 0, &source, 0, Some(&region));
+        }
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe { self.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }
+            .map_err(|e| format!("Map: {e}"))?;
+        let mut rgba = vec![0u8; width as usize * height as usize * 4];
+        {
+            let src_base = mapped.pData as *const u32;
+            let dst = rgba.as_mut_ptr() as *mut u32;
+            let row_pitch_u32 = mapped.RowPitch as usize / 4;
+            for y in 0..height as usize {
+                let src_row = unsafe { src_base.add(y * row_pitch_u32) };
+                let dst_row = unsafe { dst.add(y * width as usize) };
+                for x in 0..width as usize {
+                    let v = unsafe { *src_row.add(x) };
+                    let out =
+                        ((v & 0xFF) << 16) | (v & 0xFF00) | ((v >> 16) & 0xFF) | 0xFF00_0000;
+                    unsafe { *dst_row.add(x) = out };
+                }
+            }
+        }
+        unsafe { self.context.Unmap(&staging, 0) };
+        let _ = staging;
+        Ok(rgba)
+    }
+}
+
+struct WarmMonitor {
+    origin: (i32, i32),
+    scale: f32,
+    width: u32,
+    height: u32,
+    req: Sender<mpsc::SyncSender<Result<Vec<u8>, String>>>,
+    /// 最近一次抓帧是否成功（仅统计/调试用）。
+    _busy: Arc<AtomicBool>,
+}
+
+/// 常驻 WGC 捕获会话（每块显示器一个后台线程），供热备截图进程反复取帧。
+pub struct WarmCapture {
+    monitors: Vec<WarmMonitor>,
+}
+
+impl WarmCapture {
+    pub fn new() -> Result<Self, String> {
+        unsafe {
+            let mut hmons: Vec<isize> = Vec::new();
+            let _ = EnumDisplayMonitors(
+                None,
+                None,
+                Some(warm_enum_monitor_proc),
+                LPARAM(&mut hmons as *mut Vec<isize> as isize),
+            );
+            let mut monitors = Vec::new();
+            let mut last_err = String::new();
+            for hm in hmons {
+                let hmon = HMONITOR(hm as *mut core::ffi::c_void);
+                let mut info = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if !GetMonitorInfoW(hmon, &mut info).as_bool() {
+                    continue;
+                }
+                let w = (info.rcMonitor.right - info.rcMonitor.left).max(0) as u32;
+                let h = (info.rcMonitor.bottom - info.rcMonitor.top).max(0) as u32;
+                if w == 0 || h == 0 {
+                    continue;
+                }
+                let (mut dx, mut dy) = (0u32, 0u32);
+                let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+                let scale = if dx > 0 { dx as f32 / 96.0 } else { 1.0 };
+                let (req_tx, req_rx) =
+                    mpsc::channel::<mpsc::SyncSender<Result<Vec<u8>, String>>>();
+                let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
+                let hm_addr = hm;
+                let spawned = thread::Builder::new()
+                    .name("zephin-warm-capture".into())
+                    .spawn(move || {
+                        let hmon = HMONITOR(hm_addr as *mut core::ffi::c_void);
+                        let mut worker = match WarmWorker::new(hmon, w, h) {
+                            Ok(w) => {
+                                let _ = ready_tx.send(Ok(()));
+                                w
+                            }
+                            Err(e) => {
+                                let _ = ready_tx.send(Err(e));
+                                return;
+                            }
+                        };
+                        loop {
+                            // 空闲时也丢弃旧帧，保持帧池流动
+                            if let Some(f) = worker.take_latest() {
+                                drop(f);
+                            }
+                            while worker.frames_rx.try_recv().is_ok() {}
+                            match req_rx.recv_timeout(Duration::from_millis(4)) {
+                                Ok(resp) => {
+                                    let res = worker.grab();
+                                    let _ = resp.send(res);
+                                }
+                                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            }
+                        }
+                    });
+                if let Err(e) = spawned {
+                    last_err = e.to_string();
+                    continue;
+                }
+                match ready_rx.recv() {
+                    Ok(Ok(())) => monitors.push(WarmMonitor {
+                        origin: (info.rcMonitor.left, info.rcMonitor.top),
+                        scale,
+                        width: w,
+                        height: h,
+                        req: req_tx,
+                        _busy: Arc::new(AtomicBool::new(false)),
+                    }),
+                    Ok(Err(e)) => last_err = e,
+                    Err(e) => last_err = e.to_string(),
+                }
+            }
+            if monitors.is_empty() {
+                return Err(if last_err.is_empty() {
+                    "没有可用的显示器捕获会话".to_string()
+                } else {
+                    last_err
+                });
+            }
+            Ok(Self { monitors })
+        }
+    }
+
+    /// 抓取光标所在显示器的当前画面（物理像素、RGBA）。
+    pub fn capture_under_cursor(&self) -> Result<CapturedMonitor, String> {
+        unsafe {
+            let mut pt = POINT::default();
+            GetCursorPos(&mut pt).map_err(|e| format!("GetCursorPos: {e}"))?;
+            let m = self
+                .monitors
+                .iter()
+                .find(|m| {
+                    pt.x >= m.origin.0
+                        && pt.x < m.origin.0 + m.width as i32
+                        && pt.y >= m.origin.1
+                        && pt.y < m.origin.1 + m.height as i32
+                })
+                .ok_or_else(|| "光标不在已预热的显示器内".to_string())?;
+            let (resp_tx, resp_rx) = mpsc::sync_channel(1);
+            m.req
+                .send(resp_tx)
+                .map_err(|_| "捕获线程已退出".to_string())?;
+            let rgba = resp_rx
+                .recv_timeout(Duration::from_millis(400))
+                .map_err(|_| "等待抓帧超时".to_string())??;
+            if rgba.len() != m.width as usize * m.height as usize * 4 {
+                return Err("WGC 输出尺寸不匹配".to_string());
+            }
+            Ok(CapturedMonitor {
+                origin: m.origin,
+                scale: m.scale,
+                width: m.width,
+                height: m.height,
+                rgba,
+            })
+        }
     }
 }
