@@ -1,6 +1,8 @@
 //! 固定到屏幕的置顶图片窗口（`--pin <png> <x> <y> <w> <h> <scale>`）。
-//! 参考上游 Snow Shot 的固定窗缩放：滚轮中等步进（10%）、Ctrl 细微（1%）、Shift 快速（25%），
-//! 以光标位置为锚点缩放；浅色模式使用黑色背景光晕、深色模式使用白色背景光晕。
+//! 参考上游 Snow Shot：滚轮中等步进（10%）、Ctrl 细微（1%）、Shift 快速（25%），以光标位置为锚点缩放；
+//! 阴影复刻上游固定贴图 `ScreenshotPinnedDecorationRenderer` / `shadow_profile`：
+//! 四周对称 16 物理像素宽、无偏移、颜色 #BFBFBF，峰值 alpha = 0.36 * color.alpha，
+//! 按 (1 - d / width)^4 衰减；内容带 1px #DBDBDB 边框。
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -11,91 +13,71 @@ use eframe::egui::{
 };
 use image::RgbaImage;
 
-/// 图片四周为投影预留的逻辑像素（需 ≥ blur + |offset| = 21）。
-const GLOW_PAD: f32 = 22.0;
 const MIN_ZOOM_PCT: f32 = 10.0;
 const MAX_ZOOM_PCT: f32 = 500.0;
 
-/// 贴图投影参数，与上游 AdFloatingSurface 默认值一致：blur 18、向下偏移 3、黑色 alpha 90。
-const SHADOW_BLUR: f32 = 18.0;
-const SHADOW_OFFSET_Y: f32 = 3.0;
-const SHADOW_ALPHA: f32 = 90.0;
+/// 上游 `pinnedShadowMargin`（Windows 使用 PhysicalPixels 单位）= 16 物理像素。
+const SHADOW_WIDTH_PX: i32 = 16;
+/// 上游 `shadow_profile::peakAlphaScale`。
+const SHADOW_PEAK_ALPHA: f32 = 0.36;
+/// 上游默认固定贴图阴影色 #BFBFBF（未激活状态）。
+const SHADOW_COLOR: (u8, u8, u8) = (191, 191, 191);
+/// 上游默认固定贴图边框色 #DBDBDB（1px）。
+const BORDER_COLOR: (u8, u8, u8) = (219, 219, 219);
+/// 上游固定贴图激活态（边框与阴影）颜色 #69B1FF。
+const ACTIVE_COLOR: (u8, u8, u8) = (105, 177, 255);
 
-/// 按上游 createShadowTile 的层叠扩张算法生成九宫格阴影贴图：
-/// 从外到内逐层扩张矩形、每层只叠加 color.alpha/(blur+1) 的透明度，中心再补一层实心核心。
-/// 返回 (阴影像素图, 九宫格物理切片宽度)。
-fn build_shadow_tile(dpr: f32) -> (egui::ColorImage, i32) {
-    let blur_px = (SHADOW_BLUR * dpr).max(1.0);
-    let off_y_px = SHADOW_OFFSET_Y * dpr;
-    let steps = blur_px.round() as i32;
-    let slice_px = blur_px.round() as i32 + off_y_px.abs().round() as i32 + 2;
-    let side = (slice_px * 2 + 1) as usize;
-    let mut alpha = vec![0.0_f32; side * side];
-
-    // 在 alpha 缓冲区上按覆盖率叠加一个轴对齐矩形（radius = 0）
-    let mut add_rect = |fx0: f32, fy0: f32, fx1: f32, fy1: f32, a: f32, buf: &mut Vec<f32>| {
-        if fx1 <= 0.0 || fy1 <= 0.0 || fx0 >= side as f32 || fy0 >= side as f32 {
-            return;
-        }
-        let x0 = fx0.floor().max(0.0) as usize;
-        let x1 = (fx1.ceil().min(side as f32)) as usize;
-        let y0 = fy0.floor().max(0.0) as usize;
-        let y1 = (fy1.ceil().min(side as f32)) as usize;
-        for y in y0..y1 {
-            let cov_y = ((y as f32 + 1.0).min(fy1) - (y as f32).max(fy0)).clamp(0.0, 1.0);
-            if cov_y <= 0.0 {
+/// 复刻上游 `buildShadowAsset`（radius = 0、shadow = 16 物理像素）：
+/// 生成 (2*width + 1) 的九宫格阴影贴图。每个像素按到矩形轮廓的距离 d 计算
+/// alpha = 255 * 0.36 * (1 - d / width)^4，四角为圆角外扩（欧氏距离），内容内部透明。
+fn build_shadow_tile(color: (u8, u8, u8)) -> egui::ColorImage {
+    let shadow = SHADOW_WIDTH_PX;
+    let side = (shadow * 2 + 1) as usize;
+    let center = side as f32 / 2.0;
+    let half = center - shadow as f32;
+    let mut rgba = vec![0u8; side * side * 4];
+    let put = |rgba: &mut [u8], x: usize, y: usize, alpha: u8| {
+        let i = (y * side + x) * 4;
+        rgba[i] = color.0;
+        rgba[i + 1] = color.1;
+        rgba[i + 2] = color.2;
+        rgba[i + 3] = alpha;
+    };
+    for y in 0..=shadow as usize {
+        for x in 0..=shadow as usize {
+            // 像素中心相对 1x1 核心矩形的带符号距离（上游 roundedRectangleDistance, radius=0）
+            let px = x as f32 + 0.5 - center;
+            let py = y as f32 + 0.5 - center;
+            let qx = px.abs() - half;
+            let qy = py.abs() - half;
+            let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+            let distance = outside + qx.max(qy).min(0.0);
+            if distance < 0.0 || distance >= shadow as f32 {
                 continue;
             }
-            for x in x0..x1 {
-                let cov_x = ((x as f32 + 1.0).min(fx1) - (x as f32).max(fx0)).clamp(0.0, 1.0);
-                if cov_x <= 0.0 {
-                    continue;
-                }
-                let layer = a * cov_x * cov_y;
-                let slot = &mut buf[y * side + x];
-                *slot = 1.0 - (1.0 - *slot) * (1.0 - layer);
+            let remaining = (1.0 - distance / shadow as f32).clamp(0.0, 1.0);
+            let alpha = (255.0 * SHADOW_PEAK_ALPHA * remaining.powi(4)).round() as u8;
+            if alpha == 0 {
+                continue;
             }
+            let mx = side - 1 - x;
+            let my = side - 1 - y;
+            put(&mut rgba, x, y, alpha);
+            put(&mut rgba, mx, y, alpha);
+            put(&mut rgba, x, my, alpha);
+            put(&mut rgba, mx, my, alpha);
         }
-    };
-
-    let core = slice_px as f32;
-    let color_a = (SHADOW_ALPHA / 255.0).clamp(0.0, 1.0);
-    let steps_f = steps.max(1) as f32;
-    let layer_a = (SHADOW_ALPHA / (steps_f + 1.0)).round().max(1.0) / 255.0;
-    for step in (1..=steps).rev() {
-        let expansion = blur_px * step as f32 / steps_f;
-        add_rect(
-            core - expansion,
-            core - expansion + off_y_px,
-            core + 1.0 + expansion,
-            core + 1.0 + expansion + off_y_px,
-            layer_a,
-            &mut alpha,
-        );
     }
-    add_rect(
-        core,
-        core + off_y_px,
-        core + 1.0,
-        core + 1.0 + off_y_px,
-        color_a,
-        &mut alpha,
-    );
-
-    let mut rgba = vec![0u8; side * side * 4];
-    for (i, a) in alpha.iter().enumerate() {
-        rgba[i * 4 + 3] = (a.clamp(0.0, 1.0) * 255.0).round() as u8;
-    }
-    let img = egui::ColorImage::from_rgba_unmultiplied([side, side], &rgba);
-    (img, slice_px)
+    egui::ColorImage::from_rgba_unmultiplied([side, side], &rgba)
 }
 
 struct PinApp {
     tex: egui::TextureHandle,
-    /// 九宫格投影贴图
+    /// 九宫格投影贴图（33×33 物理像素，对应 16px 阴影宽度）：默认灰色 / 悬停激活蓝色
     shadow_tex: egui::TextureHandle,
-    shadow_dpr: f32,
-    shadow_slice_px: i32,
+    shadow_active_tex: egui::TextureHandle,
+    /// 图片四周为阴影预留的逻辑边距（16 物理像素 / dpr）
+    pad: f32,
     /// 原始图像（用于复制/保存）
     image: RgbaImage,
     save_dir: String,
@@ -122,6 +104,7 @@ impl PinApp {
         ctx: &egui::Context,
         img: RgbaImage,
         size: egui::Vec2,
+        pad: f32,
         save_dir: String,
         shared_dir: String,
         ocr_model: String,
@@ -133,15 +116,21 @@ impl PinApp {
             img.as_raw(),
         );
         let tex = ctx.load_texture("zephin_pin_image", color_image, egui::TextureOptions::LINEAR);
-        let dpr = ctx.pixels_per_point().max(1.0);
-        let (shadow_img, shadow_slice_px) = build_shadow_tile(dpr);
-        let shadow_tex =
-            ctx.load_texture("zephin_pin_shadow", shadow_img, egui::TextureOptions::LINEAR);
+        let shadow_tex = ctx.load_texture(
+            "zephin_pin_shadow",
+            build_shadow_tile(SHADOW_COLOR),
+            egui::TextureOptions::LINEAR,
+        );
+        let shadow_active_tex = ctx.load_texture(
+            "zephin_pin_shadow_active",
+            build_shadow_tile(ACTIVE_COLOR),
+            egui::TextureOptions::LINEAR,
+        );
         Self {
             tex,
             shadow_tex,
-            shadow_dpr: dpr,
-            shadow_slice_px,
+            shadow_active_tex,
+            pad,
             image: img,
             save_dir,
             feedback: None,
@@ -243,23 +232,21 @@ impl PinApp {
             return;
         }
         let new_size = self.base_size * (target / 100.0);
-        let old_image = Rect::from_min_size(
-            Pos2::new(GLOW_PAD, GLOW_PAD),
-            self.image_size,
-        );
-        // 以光标在图片中的相对位置为锚点（落在光晕/窗口外时夹到边缘）
+        let pad = self.pad;
+        let old_image = Rect::from_min_size(Pos2::new(pad, pad), self.image_size);
+        // 以光标在图片中的相对位置为锚点（落在阴影/窗口外时夹到边缘）
         let fx = ((pointer.x - old_image.left()) / old_image.width().max(1.0)).clamp(0.0, 1.0);
         let fy = ((pointer.y - old_image.top()) / old_image.height().max(1.0)).clamp(0.0, 1.0);
         let cursor_global = outer.min + (pointer - Pos2::ZERO);
         let new_outer_min = Pos2::new(
-            cursor_global.x - (GLOW_PAD + fx * new_size.x),
-            cursor_global.y - (GLOW_PAD + fy * new_size.y),
+            cursor_global.x - (pad + fx * new_size.x),
+            cursor_global.y - (pad + fy * new_size.y),
         );
         self.zoom_pct = target;
         self.image_size = new_size;
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(
-            new_size.x + GLOW_PAD * 2.0,
-            new_size.y + GLOW_PAD * 2.0,
+            new_size.x + pad * 2.0,
+            new_size.y + pad * 2.0,
         )));
         ctx.send_viewport_cmd(ViewportCommand::OuterPosition(new_outer_min));
     }
@@ -277,32 +264,36 @@ impl eframe::App for PinApp {
         let dark = ui.visuals().dark_mode;
         let painter = ui.painter().clone();
         let uv = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
-        let image_rect = full.shrink(GLOW_PAD);
+        let pad = self.pad;
+        let image_rect = full.shrink(pad);
 
-        // 柔和投影：与上游 AdFloatingSurface 一致的层叠扩张算法 + 九宫格拉伸
+        let pointer = ui.input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()));
+        let hovering_image = pointer.map(|p| image_rect.contains(p)).unwrap_or(false);
+
+        // 阴影：上游固定贴图 shadow_profile（16px、无偏移、#BFBFBF、峰值 0.36、(1-d/w)^4）
         let op = self.opacity.clamp(0.2, 1.0);
-        let dpr = ctx.pixels_per_point().max(1.0);
-        if (dpr - self.shadow_dpr).abs() > 0.02 {
-            let (img, slice_px) = build_shadow_tile(dpr);
-            self.shadow_dpr = dpr;
-            self.shadow_slice_px = slice_px;
-            self.shadow_tex.set(img, egui::TextureOptions::LINEAR);
-        }
         {
-            let m_left = SHADOW_BLUR.ceil();
-            let m_right = SHADOW_BLUR.ceil();
-            let m_top = (SHADOW_BLUR - SHADOW_OFFSET_Y).ceil();
-            let m_bottom = (SHADOW_BLUR + SHADOW_OFFSET_Y).ceil();
-            let sx0 = image_rect.left() - m_left;
-            let sx1 = image_rect.right() + m_right;
-            let sy0 = image_rect.top() - m_top;
-            let sy1 = image_rect.bottom() + m_bottom;
-            let slice_l = self.shadow_slice_px as f32 / dpr;
-            let side_l = (self.shadow_slice_px * 2 + 1) as f32 / dpr;
-            let xs = [sx0, sx0 + m_left, sx1 - m_right, sx1];
-            let ys = [sy0, sy0 + m_top, sy1 - m_bottom, sy1];
-            let src = [0.0, slice_l, side_l - slice_l, side_l];
-            let mut mesh = egui::Mesh::with_texture(self.shadow_tex.id());
+            let side = (SHADOW_WIDTH_PX * 2 + 1) as f32;
+            let slice = SHADOW_WIDTH_PX as f32;
+            let xs = [
+                image_rect.left() - pad,
+                image_rect.left(),
+                image_rect.right(),
+                image_rect.right() + pad,
+            ];
+            let ys = [
+                image_rect.top() - pad,
+                image_rect.top(),
+                image_rect.bottom(),
+                image_rect.bottom() + pad,
+            ];
+            let src = [0.0, slice / side, (side - slice) / side, 1.0];
+            let shadow_tex = if hovering_image {
+                &self.shadow_active_tex
+            } else {
+                &self.shadow_tex
+            };
+            let mut mesh = egui::Mesh::with_texture(shadow_tex.id());
             let tint = Color32::from_rgba_unmultiplied(255, 255, 255, (op * 255.0).round() as u8);
             for iy in 0..3 {
                 for ix in 0..3 {
@@ -313,11 +304,11 @@ impl eframe::App for PinApp {
                     if dst.width() <= 0.0 || dst.height() <= 0.0 {
                         continue;
                     }
-                    let uv = Rect::from_min_max(
-                        Pos2::new(src[ix] / side_l, src[iy] / side_l),
-                        Pos2::new(src[ix + 1] / side_l, src[iy + 1] / side_l),
+                    let uv_rect = Rect::from_min_max(
+                        Pos2::new(src[ix], src[iy]),
+                        Pos2::new(src[ix + 1], src[iy + 1]),
                     );
-                    mesh.add_rect_with_uv(dst, uv, tint);
+                    mesh.add_rect_with_uv(dst, uv_rect, tint);
                 }
             }
             painter.add(egui::Shape::mesh(mesh));
@@ -325,20 +316,24 @@ impl eframe::App for PinApp {
         // 图片本体（带整体透明度）
         let img_tint = Color32::from_rgba_unmultiplied(255, 255, 255, (op * 255.0) as u8);
         painter.image(self.tex.id(), image_rect, uv, img_tint);
-        let border = if dark {
-            Color32::from_rgba_unmultiplied(255, 255, 255, (70.0 * op) as u8)
+        // 上游 1px 边框：默认 #DBDBDB，悬停激活时 #69B1FF（随整体透明度淡出）
+        let border_rgb = if hovering_image {
+            ACTIVE_COLOR
         } else {
-            Color32::from_rgba_unmultiplied(0, 0, 0, (38.0 * op) as u8)
+            BORDER_COLOR
         };
+        let border = Color32::from_rgba_unmultiplied(
+            border_rgb.0,
+            border_rgb.1,
+            border_rgb.2,
+            (op * 255.0).round() as u8,
+        );
         painter.rect_stroke(
             image_rect,
             CornerRadius::ZERO,
             Stroke::new(1.0, border),
             StrokeKind::Inside,
         );
-
-        let pointer = ui.input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()));
-        let hovering_image = pointer.map(|p| image_rect.contains(p)).unwrap_or(false);
 
         // 悬浮在固定图上时显示「复制 / 保存」按钮（位于图片左上角内）
         let btn_w = 46.0_f32;
@@ -658,9 +653,11 @@ pub fn run_pin(args: &[String]) -> i32 {
     let ocr_model = std::env::var("ZEPHIN_PIN_OCR_MODEL").unwrap_or_else(|_| "small".into());
     let data_dir = std::env::var("ZEPHIN_DATA_DIR").unwrap_or_default();
     let img_size = egui::vec2((pw / scale).max(40.0), (ph / scale).max(40.0));
-    // 窗口比图片大一圈，留出透明光晕绘制区域
-    let pos = egui::pos2(px / scale - GLOW_PAD, py / scale - GLOW_PAD);
-    let win_size = egui::vec2(img_size.x + GLOW_PAD * 2.0, img_size.y + GLOW_PAD * 2.0);
+    // 阴影固定 16 物理像素宽，逻辑边距 = 16 / dpi 缩放
+    let pad = SHADOW_WIDTH_PX as f32 / scale;
+    // 窗口比图片大一圈，四周留出透明阴影绘制区域（物理宽度恒为 16px）
+    let pos = egui::pos2(px / scale - pad, py / scale - pad);
+    let win_size = egui::vec2(img_size.x + pad * 2.0, img_size.y + pad * 2.0);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Zephin 固定截图")
@@ -684,6 +681,7 @@ pub fn run_pin(args: &[String]) -> i32 {
                 &cc.egui_ctx,
                 img,
                 img_size,
+                pad,
                 save_dir,
                 shared_dir,
                 ocr_model,
