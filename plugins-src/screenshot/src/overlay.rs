@@ -1965,9 +1965,7 @@ impl ShotApp {
                 set_cloaked(hwnd, false);
                 self.active = true;
                 self.focus_until = Some(Instant::now() + Duration::from_millis(900));
-                unsafe {
-                    let _ = SetForegroundWindow(HWND(hwnd as *mut core::ffi::c_void));
-                }
+                crate::crosshair::force_foreground(hwnd);
             } else {
                 unsafe {
                     let h = HWND(hwnd as *mut core::ffi::c_void);
@@ -2008,6 +2006,7 @@ impl ShotApp {
         self.toast = None;
         self.toolbar_rect = Rect::NOTHING;
         self.focus_until = None;
+        crate::crosshair::set_active(false);
         self.warm_busy.store(false, Ordering::SeqCst);
         if self.prev_foreground != 0 && self.prev_foreground != hwnd {
             unsafe {
@@ -2671,9 +2670,8 @@ impl eframe::App for ShotApp {
                 self.active = true;
                 self.focus_until = Some(Instant::now() + Duration::from_millis(900));
                 ctx.send_viewport_cmd(ViewportCommand::Focus);
-                unsafe {
-                    let _ = SetForegroundWindow(HWND(hwnd as *mut core::ffi::c_void));
-                }
+                crate::crosshair::force_foreground(hwnd);
+                crate::crosshair::set_active(true);
                 ctx.request_repaint();
             }
             if self.reveal_pending {
@@ -2948,11 +2946,7 @@ impl eframe::App for ShotApp {
             ctx.send_viewport_cmd(ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(ViewportCommand::Focus);
             self.focus_until = Some(Instant::now() + Duration::from_millis(900));
-            if hwnd != 0 {
-                unsafe {
-                    let _ = SetForegroundWindow(HWND(hwnd as *mut core::ffi::c_void));
-                }
-            }
+            crate::crosshair::force_foreground(hwnd);
             ctx.request_repaint();
         }
         // 抢焦点失败时短暂重试，确保 Esc / 方向键能落到覆盖层
@@ -2961,9 +2955,7 @@ impl eframe::App for ShotApp {
                 if hwnd != 0 {
                     let fg = unsafe { GetForegroundWindow() };
                     if fg.0 as isize != hwnd {
-                        unsafe {
-                            let _ = SetForegroundWindow(HWND(hwnd as *mut core::ffi::c_void));
-                        }
+                        crate::crosshair::force_foreground(hwnd);
                     }
                 }
                 ctx.request_repaint_after(Duration::from_millis(50));
