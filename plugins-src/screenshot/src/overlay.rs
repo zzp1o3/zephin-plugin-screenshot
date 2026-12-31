@@ -3028,7 +3028,8 @@ impl ShotApp {
             let ann = self.annotations.get(idx)?;
             match &ann.shape {
                 Shape::Text { text, .. } | Shape::Bubble { text, .. } | Shape::Watermark { text, .. } => {
-                    Some((idx, text.clone()))
+                    // 单行快捷输入框里把换行显示为字面量 \n，避免 egui 单行编辑框把换行画成特殊字符
+                    Some((idx, text.replace('\r', "").replace('\n', "\\n")))
                 }
                 _ => None,
             }
@@ -3402,11 +3403,12 @@ impl ShotApp {
                     self.push_undo();
                     self.quick_edit_active = Some(idx);
                 }
+                let new_text = quick_text.replace("\\n", "\n");
                 match &mut self.annotations[idx].shape {
                     Shape::Text { text, .. }
                     | Shape::Bubble { text, .. }
                     | Shape::Watermark { text, .. } => {
-                        *text = quick_text;
+                        *text = new_text;
                     }
                     _ => {}
                 }

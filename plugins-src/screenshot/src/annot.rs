@@ -440,6 +440,7 @@ fn layout_text_lines(
 ) -> Vec<std::sync::Arc<egui::Galley>> {
     let mut out = Vec::new();
     for line in text.split('\n') {
+        let line = line.trim_end_matches('\r');
         let mut job = egui::text::LayoutJob::default();
         let fmt = egui::TextFormat {
             font_id: FontId::proportional(font_size.max(10.0)),
