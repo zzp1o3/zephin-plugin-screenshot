@@ -1645,7 +1645,7 @@ impl ShotApp {
                                 } else {
                                     0.0
                                 };
-                                self.annotations[idx].translate(egui::vec2(dx, dy));
+                                self.annotations[idx].translate(delta + egui::vec2(dx, dy));
                             } else {
                                 self.annotations[idx].translate(delta);
                             }
@@ -2405,12 +2405,14 @@ impl eframe::App for ShotApp {
             for ann in &self.annotations {
                 ann.paint(&clip, &self.img, screen);
             }
-            // 选中的标注元素：蓝色虚线框（与预警式预览统一风格，不填充）
-            if let Some(idx) = self.selected_ann {
-                if let Some(ann) = self.annotations.get(idx) {
-                    let b = ann.bounds(&painter).expand(5.0).intersect(sel);
-                    if b.width() > 1.0 && b.height() > 1.0 {
-                        dashed_rect_stroke(&painter, b, PREVIEW_DASH_COLOR, 2.0, 7.0, 5.0);
+            // 选中的标注元素：蓝色虚线框（仅交互时显示，冻结导出帧时不画，避免被固定/复制进图片）
+            if !self.frozen {
+                if let Some(idx) = self.selected_ann {
+                    if let Some(ann) = self.annotations.get(idx) {
+                        let b = ann.bounds(&painter).expand(5.0).intersect(sel);
+                        if b.width() > 1.0 && b.height() > 1.0 {
+                            dashed_rect_stroke(&painter, b, PREVIEW_DASH_COLOR, 2.0, 7.0, 5.0);
+                        }
                     }
                 }
             }
