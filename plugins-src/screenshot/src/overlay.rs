@@ -362,6 +362,36 @@ fn node_handles(ann: &Annotation) -> Vec<(NodeKind, Pos2)> {
         _ => Vec::new(),
     }
 }
+/// 选中元素旋转手柄的位置：元素本地包围框上边中点再向上偏移，并随元素一起旋转。
+fn rotation_handle_pos(ann: &Annotation, painter: &egui::Painter) -> Pos2 {
+    let lb = ann.local_bounds(painter);
+    let pivot = lb.center();
+    let local = Pos2::new(pivot.x, lb.top() - 26.0);
+    crate::annot::rot_pt(local, pivot, ann.rotation)
+}
+
+/// 旋转后的 8 向手柄位置（本地手柄坐标绕 pivot 旋转）。
+fn rotated_handles(lb: Rect, pivot: Pos2, rot: f32) -> Vec<Pos2> {
+    let local = [
+        lb.left_top(),
+        Pos2::new(lb.center().x, lb.top()),
+        lb.right_top(),
+        Pos2::new(lb.right(), lb.center().y),
+        lb.right_bottom(),
+        Pos2::new(lb.center().x, lb.bottom()),
+        lb.left_bottom(),
+        Pos2::new(lb.left(), lb.center().y),
+    ];
+    local
+        .into_iter()
+        .map(|p| crate::annot::rot_pt(p, pivot, rot))
+        .collect()
+}
+
+fn dashes_polyline(painter: &egui::Painter, pts: &[Pos2], color: Color32, width: f32, dash: f32, gap: f32) {
+    painter.extend(egui::Shape::dashed_line(&pts.to_vec(), Stroke::new(width, color), dash, gap));
+}
+
 fn hit_node_handle(ann: &Annotation, pos: Pos2, radius: f32) -> Option<NodeKind> {
     node_handles(ann)
         .into_iter()
@@ -546,6 +576,8 @@ struct ShotApp {
     ann_resize: Option<(usize, AnnHandle, Rect, Pos2, Annotation)>,
     /// 正在拖拽箭头/直线节点：(元素索引, 节点, 原始标注副本)
     ann_node: Option<(usize, NodeKind, Annotation)>,
+    /// 正在旋转元素：(元素索引, 旋转中心, 起始角, 起始旋转角, 原始标注副本)
+    ann_rotate: Option<(usize, Pos2, f32, f32, Annotation)>,
     undo_stack: Vec<Vec<Annotation>>,
     redo_stack: Vec<Vec<Annotation>>,
     drawing: Option<Drawing>,
@@ -655,6 +687,7 @@ impl ShotApp {
             ann_drag: None,
             ann_resize: None,
             ann_node: None,
+            ann_rotate: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             drawing: None,
@@ -876,7 +909,9 @@ impl ShotApp {
             dash: self.dash_style,
             filled: self.filled,
             arrow_kind: self.arrow_kind,
+            arrow_u: 0.5,
             arrow_bend: 0.22,
+            rotation: 0.0,
             bold: self.font_bold,
             italic: self.font_italic,
             underline: self.font_underline,
@@ -939,6 +974,25 @@ impl ShotApp {
             underline: self.font_underline,
             strike: self.font_strike,
             align: self.font_align,
+            text_bg: false,
+            text_stroke: false,
+        });
+    }
+
+    fn start_watermark(&mut self, pos: Pos2) {
+        self.commit_text();
+        self.editing = Some(TextEditState {
+            pos,
+            text: "机密".to_string(),
+            color: self.color,
+            font_size: self.font_size.max(20.0),
+            request_focus: true,
+            target: EditTarget::NewWatermark,
+            bold: true,
+            italic: false,
+            underline: false,
+            strike: false,
+            align: 0,
             text_bg: false,
             text_stroke: false,
         });
@@ -1009,6 +1063,11 @@ impl ShotApp {
             }
             return;
         }
+        let text = if text.trim().is_empty() && edit.target == EditTarget::NewWatermark {
+            "水印".to_string()
+        } else {
+            text
+        };
         if text.trim().is_empty() {
             return;
         }
@@ -1755,7 +1814,9 @@ impl ShotApp {
             return;
         }
         if pressed(egui::Key::Escape) {
-            if self.ann_node.is_some() {
+            if self.ann_rotate.is_some() {
+                self.ann_rotate = None;
+            } else if self.ann_node.is_some() {
                 self.ann_node = None;
             } else if self.ann_resize.is_some() {
                 self.ann_resize = None;
@@ -2007,7 +2068,7 @@ impl ShotApp {
                 if let Some(idx) = self.selected_ann {
                     if idx < self.annotations.len() {
                         let painter = ui.painter().clone();
-                        let old = self.annotations[idx].bounds(&painter);
+                        let old = self.annotations[idx].local_bounds(&painter);
                         let factor = if steps > 0 {
                             1.06_f32.powi(steps)
                         } else {
@@ -2086,14 +2147,27 @@ impl ShotApp {
                 CursorIcon::Crosshair
             } else if self.tool == Tool::Move {
                 if let (Some(sel), Some(p)) = (self.selection, pos) {
-                    // 1) 已选元素：线/箭头优先节点手柄，其余用 8 向缩放手柄
+                    // 1) 已选元素：旋转手柄 / 节点手柄 / 8 向缩放手柄（均按元素旋转后的位置判定）
+                    let painter = ui.painter().clone();
                     let ann_handle_cursor = self.selected_ann.and_then(|idx| {
                         let ann = self.annotations.get(idx)?;
-                        if is_node_edited(ann) {
-                            return hit_node_handle(ann, p, 8.0).map(|_| CursorIcon::Move);
+                        let lb = ann.local_bounds(&painter);
+                        let pivot = lb.center();
+                        let rot = ann.rotation;
+                        if self.ann_rotate.is_some()
+                            || (rotation_handle_pos(ann, &painter) - p).length() <= 9.0
+                        {
+                            return Some(if self.ann_rotate.is_some() {
+                                CursorIcon::Grabbing
+                            } else {
+                                CursorIcon::Grab
+                            });
                         }
-                        let b = ann.bounds(&ui.painter().clone());
-                        hit_ann_handle(b, p, 8.0).map(|h| match h {
+                        let lp = crate::annot::rot_pt(p, pivot, -rot);
+                        if is_node_edited(ann) {
+                            return hit_node_handle(ann, lp, 8.0).map(|_| CursorIcon::Move);
+                        }
+                        hit_ann_handle(lb, lp, 8.0).map(|h| match h {
                             AnnHandle::TL | AnnHandle::BR => CursorIcon::ResizeNwSe,
                             AnnHandle::TR | AnnHandle::BL => CursorIcon::ResizeNeSw,
                             AnnHandle::L | AnnHandle::R => CursorIcon::ResizeHorizontal,
@@ -2169,19 +2243,42 @@ impl ShotApp {
                                 return;
                             }
                         }
-                        // 先检测已选元素的 8 向编辑手柄
+                        // 先检测已选元素的旋转手柄，再检测节点手柄 / 8 向缩放手柄
                         if let Some(idx) = self.selected_ann {
-                            let node_hit = self.annotations.get(idx).and_then(|ann| {
-                                if !is_node_edited(ann) {
-                                    return None;
+                            let rot_hit = self.annotations.get(idx).and_then(|ann| {
+                                let rh = rotation_handle_pos(ann, &painter);
+                                if (rh - p).length() <= 9.0 {
+                                    let lb = ann.local_bounds(&painter);
+                                    let center = lb.center();
+                                    let start = (p.y - center.y).atan2(p.x - center.x);
+                                    Some((center, start, ann.rotation, ann.clone()))
+                                } else {
+                                    None
                                 }
-                                hit_node_handle(ann, p, 8.0).map(|k| (k, ann.clone()))
                             });
-                            if let Some((kind, original)) = node_hit {
+                            if let Some((center, start, rot0, original)) = rot_hit {
                                 self.push_undo();
                                 self.sel_drag = None;
                                 self.ann_drag = None;
                                 self.ann_resize = None;
+                                self.ann_node = None;
+                                self.ann_rotate = Some((idx, center, start, rot0, original));
+                                return;
+                            }
+                            let node_hit = self.annotations.get(idx).and_then(|ann| {
+                                if !is_node_edited(ann) {
+                                    return None;
+                                }
+                                let pivot = ann.local_bounds(&painter).center();
+                                let lp = crate::annot::rot_pt(p, pivot, -ann.rotation);
+                                hit_node_handle(ann, lp, 8.0).map(|k| (k, ann.clone(), pivot))
+                            });
+                            if let Some((kind, original, _pivot)) = node_hit {
+                                self.push_undo();
+                                self.sel_drag = None;
+                                self.ann_drag = None;
+                                self.ann_resize = None;
+                                self.ann_rotate = None;
                                 self.ann_node = Some((idx, kind, original));
                                 return;
                             }
@@ -2190,15 +2287,17 @@ impl ShotApp {
                                 None
                             } else {
                                 self.annotations.get(idx).and_then(|ann| {
-                                    let b = ann.bounds(&painter);
-                                    hit_ann_handle(b, p, 7.0).map(|h| (h, b, ann.clone()))
+                                    let lb = ann.local_bounds(&painter);
+                                    let pivot = lb.center();
+                                    let lp = crate::annot::rot_pt(p, pivot, -ann.rotation);
+                                    hit_ann_handle(lb, lp, 7.0).map(|h| (h, lb, ann.clone(), lp))
                                 })
                             };
-                            if let Some((h, b, original)) = hit {
+                            if let Some((h, b, original, lp)) = hit {
                                 self.push_undo();
                                 self.sel_drag = None;
                                 self.ann_drag = None;
-                                self.ann_resize = Some((idx, h, b, p, original));
+                                self.ann_resize = Some((idx, h, b, lp, original));
                                 return;
                             }
                         }
@@ -2271,18 +2370,7 @@ impl ShotApp {
                                 self.annotations.push(ann);
                                 self.remember_color(self.color);
                             }
-                            Tool::Watermark => {
-                                self.push_undo();
-                                let mut ann = Annotation::plain(
-                                    Shape::Watermark { pos: p, text: "Zephin 水印".to_string() },
-                                    self.color,
-                                    self.width,
-                                    self.font_size.max(16.0),
-                                );
-                                ann.italic = true;
-                                self.annotations.push(ann);
-                                self.remember_color(self.color);
-                            }
+                            Tool::Watermark => self.start_watermark(p),
                             Tool::Number => {
                                 self.push_undo();
                                 let n = self.next_number;
@@ -2342,13 +2430,35 @@ impl ShotApp {
 
         if down {
             if let Some(p) = pos {
+                let rotate_state = self
+                    .ann_rotate
+                    .as_ref()
+                    .map(|(i, c, s0, r0, a)| (*i, *c, *s0, *r0, a.clone()));
+                if let Some((idx, center, start_ang, orig_rot, orig_ann)) = rotate_state {
+                    if idx < self.annotations.len() {
+                        let ang = (p.y - center.y).atan2(p.x - center.x);
+                        let mut updated = orig_ann;
+                        updated.rotation = orig_rot + (ang - start_ang);
+                        self.annotations[idx] = updated;
+                        ui.ctx().request_repaint();
+                    } else {
+                        self.ann_rotate = None;
+                    }
+                    return;
+                }
                 let node_state = self.ann_node.as_ref().map(|(i, k, a)| (*i, *k, a.clone()));
                 if let Some((idx, kind, orig_ann)) = node_state {
                     if idx < self.annotations.len() {
-                        let target = self
-                            .selection
-                            .map(|sel| Pos2::new(p.x.clamp(sel.left(), sel.right()), p.y.clamp(sel.top(), sel.bottom())))
-                            .unwrap_or(p);
+                        let painter = ui.painter().clone();
+                        let center = orig_ann.local_bounds(&painter).center();
+                        let lp = crate::annot::rot_pt(p, center, -orig_ann.rotation);
+                        let target = if orig_ann.rotation.abs() < 1e-4 {
+                            self.selection
+                                .map(|sel| Pos2::new(lp.x.clamp(sel.left(), sel.right()), lp.y.clamp(sel.top(), sel.bottom())))
+                                .unwrap_or(lp)
+                        } else {
+                            lp
+                        };
                         let mut updated = orig_ann;
                         match kind {
                             NodeKind::Start => updated.move_endpoint(true, target),
@@ -2370,8 +2480,10 @@ impl ShotApp {
                     if idx < self.annotations.len() {
                         let (mut l, mut t, mut r, mut b) =
                             (orig.left(), orig.top(), orig.right(), orig.bottom());
-                        let dx = p.x - start.x;
-                        let dy = p.y - start.y;
+                        // 指针换算到元素本地（未旋转）坐标系再计算缩放
+                        let lp = crate::annot::rot_pt(p, orig.center(), -orig_ann.rotation);
+                        let dx = lp.x - start.x;
+                        let dy = lp.y - start.y;
                         match handle {
                             AnnHandle::TL => {
                                 l = (l + dx).min(r - 8.0);
@@ -2394,11 +2506,13 @@ impl ShotApp {
                             }
                             AnnHandle::L => l = (l + dx).min(r - 8.0),
                         }
-                        if let Some(sel) = self.selection {
-                            l = l.max(sel.left());
-                            t = t.max(sel.top());
-                            r = r.min(sel.right());
-                            b = b.min(sel.bottom());
+                        if orig_ann.rotation.abs() < 1e-4 {
+                            if let Some(sel) = self.selection {
+                                l = l.max(sel.left());
+                                t = t.max(sel.top());
+                                r = r.min(sel.right());
+                                b = b.min(sel.bottom());
+                            }
                         }
                         let new_bounds =
                             Rect::from_min_max(Pos2::new(l, t), Pos2::new(r.max(l + 8.0), b.max(t + 8.0)));
@@ -2538,6 +2652,7 @@ impl ShotApp {
             self.ann_drag = None;
             self.ann_resize = None;
             self.ann_node = None;
+            self.ann_rotate = None;
             self.snap_guides.clear();
             let region_mode = self.sel_region_mode.take();
             if let Some(drag) = self.sel_drag.take() {
@@ -3714,8 +3829,12 @@ impl eframe::App for ShotApp {
             if !self.frozen {
                 if let Some(idx) = self.selected_ann {
                     if let Some(ann) = self.annotations.get(idx) {
+                        let lb = ann.local_bounds(&painter);
+                        let pivot = lb.center();
+                        let rot = ann.rotation;
                         if is_node_edited(ann) {
                             for (kind, hp) in node_handles(ann) {
+                                let hp = crate::annot::rot_pt(hp, pivot, rot);
                                 if kind == NodeKind::Ctrl {
                                     painter.circle_filled(hp, 5.5, Color32::WHITE);
                                     painter.circle_stroke(hp, 5.5, Stroke::new(2.0, PREVIEW_DASH_COLOR));
@@ -3726,31 +3845,55 @@ impl eframe::App for ShotApp {
                                 }
                             }
                         } else {
-                            let b = ann.bounds(&painter).expand(4.0).intersect(sel);
+                            let b = lb.expand(4.0);
                             if b.width() > 1.0 && b.height() > 1.0 {
-                                dashed_rect_stroke(&painter, b, PREVIEW_DASH_COLOR, 2.0, 7.0, 5.0);
-                                let hs = [
-                                    b.left_top(),
-                                    Pos2::new(b.center().x, b.top()),
-                                    b.right_top(),
-                                    Pos2::new(b.right(), b.center().y),
-                                    b.right_bottom(),
-                                    Pos2::new(b.center().x, b.bottom()),
-                                    b.left_bottom(),
-                                    Pos2::new(b.left(), b.center().y),
-                                ];
-                                for hp in hs {
-                                    let hr = Rect::from_center_size(hp, egui::vec2(9.0, 9.0));
-                                    painter.rect_filled(hr, egui::CornerRadius::same(1), Color32::WHITE);
-                                    painter.rect_stroke(
-                                        hr,
-                                        egui::CornerRadius::same(1),
-                                        Stroke::new(1.6, PREVIEW_DASH_COLOR),
-                                        StrokeKind::Inside,
-                                    );
+                                if rot.abs() < 1e-4 {
+                                    dashed_rect_stroke(&painter, b, PREVIEW_DASH_COLOR, 2.0, 7.0, 5.0);
+                                    for hp in rotated_handles(b, pivot, 0.0) {
+                                        let hr = Rect::from_center_size(hp, egui::vec2(9.0, 9.0));
+                                        painter.rect_filled(hr, egui::CornerRadius::same(1), Color32::WHITE);
+                                        painter.rect_stroke(
+                                            hr,
+                                            egui::CornerRadius::same(1),
+                                            Stroke::new(1.6, PREVIEW_DASH_COLOR),
+                                            StrokeKind::Inside,
+                                        );
+                                    }
+                                } else {
+                                    let mut pts: Vec<Pos2> = [b.left_top(), b.right_top(), b.right_bottom(), b.left_bottom()]
+                                        .iter()
+                                        .map(|p| crate::annot::rot_pt(*p, pivot, rot))
+                                        .collect();
+                                    pts.push(pts[0]);
+                                    dashes_polyline(&painter, &pts, PREVIEW_DASH_COLOR, 2.0, 7.0, 5.0);
+                                    for hp in rotated_handles(b, pivot, rot) {
+                                        let hr = Rect::from_center_size(hp, egui::vec2(9.0, 9.0));
+                                        painter.rect_filled(hr, egui::CornerRadius::same(1), Color32::WHITE);
+                                        painter.rect_stroke(
+                                            hr,
+                                            egui::CornerRadius::same(1),
+                                            Stroke::new(1.6, PREVIEW_DASH_COLOR),
+                                            StrokeKind::Inside,
+                                        );
+                                    }
                                 }
                             }
                         }
+                        // 旋转手柄：选中元素上方圆形按钮，随元素旋转一起摆放
+                        let base_local = Pos2::new(pivot.x, lb.top() - 4.0);
+                        let base = crate::annot::rot_pt(base_local, pivot, rot);
+                        let rh = rotation_handle_pos(ann, &painter);
+                        painter.line_segment([base, rh], Stroke::new(1.4, PREVIEW_DASH_COLOR));
+                        let active = self.ann_rotate.is_some();
+                        painter.circle_filled(rh, 8.5, if active { PREVIEW_DASH_COLOR } else { Color32::WHITE });
+                        painter.circle_stroke(rh, 8.5, Stroke::new(1.8, PREVIEW_DASH_COLOR));
+                        painter.text(
+                            rh,
+                            egui::Align2::CENTER_CENTER,
+                            "↻",
+                            FontId::proportional(12.0),
+                            if active { Color32::WHITE } else { PREVIEW_DASH_COLOR },
+                        );
                     }
                 }
             }
