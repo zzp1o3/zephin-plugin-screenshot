@@ -16,10 +16,12 @@ const MAX_ZOOM_PCT: f32 = 500.0;
 
 /// 贴图边框颜色（上游固定贴图激活态 #69B1FF）。
 const BORDER_COLOR: (u8, u8, u8) = (105, 177, 255);
+/// 贴图外围蓝色边框宽度（2 物理像素，绘制在图片外侧）。
+const BORDER_WIDTH_PX: f32 = 2.0;
 
 struct PinApp {
     tex: egui::TextureHandle,
-    /// 窗口四周预留边距（无阴影时为 0）
+    /// 图片四周为外描边预留的逻辑边距（2 物理像素 / dpr）
     pad: f32,
     /// 原始图像（用于复制/保存）
     image: RgbaImage,
@@ -205,18 +207,19 @@ impl eframe::App for PinApp {
         // 图片本体（带整体透明度）
         let img_tint = Color32::from_rgba_unmultiplied(255, 255, 255, (op * 255.0) as u8);
         painter.image(self.tex.id(), image_rect, uv, img_tint);
-        // 1px 蓝色边框（上游激活态 #69B1FF），随整体透明度淡出
+        // 2px 蓝色边框：画在贴图外围（On the outside），随整体透明度淡出
         let border = Color32::from_rgba_unmultiplied(
             BORDER_COLOR.0,
             BORDER_COLOR.1,
             BORDER_COLOR.2,
             (op * 255.0).round() as u8,
         );
+        let border_w = if pad > 0.0 { pad } else { BORDER_WIDTH_PX };
         painter.rect_stroke(
             image_rect,
             CornerRadius::ZERO,
-            Stroke::new(1.0, border),
-            StrokeKind::Inside,
+            Stroke::new(border_w, border),
+            StrokeKind::Outside,
         );
 
         // 悬浮在固定图上时显示「复制 / 保存」按钮（位于图片左上角内）
@@ -537,10 +540,10 @@ pub fn run_pin(args: &[String]) -> i32 {
     let ocr_model = std::env::var("ZEPHIN_PIN_OCR_MODEL").unwrap_or_else(|_| "small".into());
     let data_dir = std::env::var("ZEPHIN_DATA_DIR").unwrap_or_default();
     let img_size = egui::vec2((pw / scale).max(40.0), (ph / scale).max(40.0));
-    // 不绘制外侧阴影，窗口与图片等大
-    let pad = 0.0_f32;
-    let pos = egui::pos2(px / scale, py / scale);
-    let win_size = img_size;
+    // 外围蓝色边框：窗口四周预留 2 物理像素，图片位置/大小保持原屏幕坐标不变
+    let pad = BORDER_WIDTH_PX / scale;
+    let pos = egui::pos2(px / scale - pad, py / scale - pad);
+    let win_size = egui::vec2(img_size.x + pad * 2.0, img_size.y + pad * 2.0);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Zephin 固定截图")
