@@ -107,9 +107,9 @@ pub struct Annotation {
     pub arrow_kind: u8,
 }
 
-/// 箭头样式编码：path(0 直线/1 曲线/2 折线) + 4*head(0 实心三角/1 开放/2 空心/3 圆点) + 16*双向
+/// 箭头样式编码：path(0 直线/1 曲线/2 折线) + 3*head(0 实心/1 开放/2 空心/3 圆点/4 锥形) + 15*双向
 fn arrow_parts(kind: u8) -> (u8, u8, bool) {
-    (kind % 4, (kind / 4) % 4, kind >= 16)
+    (kind % 3, (kind / 3) % 5, kind >= 15)
 }
 
 fn arrow_head_len(width: f32) -> f32 {
@@ -186,9 +186,10 @@ fn build_arrow(kind: u8, a: Pos2, b: Pos2, width: f32) -> ArrowGeom {
     let head_len = arrow_head_len(width);
     let trim = match head_style {
         0 => head_len * 0.95,
-        1 => width * 0.5,
+        1 => head_len * 0.45,
         2 => head_len * 0.95,
         3 => (width * 1.8).max(6.0) * 0.6,
+        4 => head_len * 0.95,
         _ => 0.0,
     };
     let n = path.len();
@@ -230,8 +231,9 @@ fn paint_arrow_head(
     let (_, left, right) = arrow_head_points(tip, prev, width);
     match style {
         1 => {
-            painter.line_segment([tip, left], stroke);
-            painter.line_segment([tip, right], stroke);
+            // 开放箭头：两翼与尖点组成一条折线，使用斜接拐角，粗细与线宽一致，整体更利落
+            let s = Stroke::new((width * 1.05).max(1.6), color);
+            painter.add(egui::Shape::line(vec![left, tip, right], s));
         }
         2 => {
             let sw = (width * 0.75).max(1.5);
@@ -247,6 +249,54 @@ fn paint_arrow_head(
         _ => {
             painter.add(egui::Shape::convex_polygon(vec![tip, left, right], color, Stroke::NONE));
         }
+    }
+}
+
+/// 锥形箭头：从尾部细逐渐变粗到箭头根部，再拼接实心三角头（视觉上更有冲击力）。
+fn paint_tapered_arrow(
+    painter: &egui::Painter,
+    geom: &ArrowGeom,
+    width: f32,
+    color: Color32,
+) {
+    let pts = &geom.path;
+    if pts.len() < 2 {
+        return;
+    }
+    let w0 = (width * 0.22).max(0.8);
+    let w1 = (width * 1.75).max(3.0);
+    // 计算每个采样点的法线（取相邻段方向的平均），沿路径按比例确定半宽
+    let mut lefts = Vec::with_capacity(pts.len());
+    let mut rights = Vec::with_capacity(pts.len());
+    let total_segs = (pts.len() - 1) as f32;
+    for i in 0..pts.len() {
+        let prev = pts[i.saturating_sub(1)];
+        let next = pts[(i + 1).min(pts.len() - 1)];
+        let mut dir = next - prev;
+        if dir.length() < 0.001 {
+            dir = *pts.last().unwrap() - pts[0];
+        }
+        let dir = dir / dir.length().max(0.001);
+        let normal = egui::vec2(-dir.y, dir.x);
+        let t = if total_segs > 0.0 { i as f32 / total_segs } else { 0.0 };
+        let half = (w0 + (w1 - w0) * t) * 0.5;
+        lefts.push(pts[i] + normal * half);
+        rights.push(pts[i] - normal * half);
+    }
+    for i in 1..pts.len() {
+        painter.add(egui::Shape::convex_polygon(
+            vec![lefts[i - 1], rights[i - 1], rights[i], lefts[i]],
+            color,
+            Stroke::NONE,
+        ));
+    }
+    for (tip, prev) in &geom.heads {
+        let (_, l, r) = arrow_head_points(*tip, *prev, width);
+        painter.add(egui::Shape::convex_polygon(
+            vec![*tip, l, r],
+            color,
+            Stroke::NONE,
+        ));
     }
 }
 
@@ -418,6 +468,7 @@ impl Annotation {
             }
             Shape::Arrow { a, b } => {
                 let geom = build_arrow(self.arrow_kind, *a, *b, self.width);
+                let tol = if geom.head_style == 4 { tol.max(self.width * 1.2) } else { tol };
                 if near_polyline(pos, &geom.path, tol) {
                     return true;
                 }
@@ -494,9 +545,13 @@ impl Annotation {
                 if geom.path.len() < 2 {
                     return;
                 }
-                paint_path(painter, &geom.path, self.color, self.width, self.dash, false);
-                for (tip, prev) in &geom.heads {
-                    paint_arrow_head(painter, *tip, *prev, self.width, geom.head_style, self.color);
+                if geom.head_style == 4 {
+                    paint_tapered_arrow(painter, &geom, self.width, self.color);
+                } else {
+                    paint_path(painter, &geom.path, self.color, self.width, self.dash, false);
+                    for (tip, prev) in &geom.heads {
+                        paint_arrow_head(painter, *tip, *prev, self.width, geom.head_style, self.color);
+                    }
                 }
             }
             Shape::Line { a, b } => {

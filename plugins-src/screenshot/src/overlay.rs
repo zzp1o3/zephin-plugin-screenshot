@@ -2390,9 +2390,9 @@ impl ShotApp {
                                 if show_arrow {
                                     ui.add_space(4.0);
                                     let (ap, ah, ad) = (
-                                        arrow_val % 4,
-                                        (arrow_val / 4) % 4,
-                                        arrow_val >= 16,
+                                        arrow_val % 3,
+                                        (arrow_val / 3) % 5,
+                                        arrow_val >= 15,
                                     );
                                     ui.label(egui::RichText::new("路径").small().color(pal.muted));
                                     for (label, val) in [("直线", 0u8), ("曲线", 1), ("折线", 2)] {
@@ -2401,24 +2401,24 @@ impl ShotApp {
                                         } else {
                                             SoftButton::new(label)
                                         };
-                                        if ui.add(btn.small().min_size(egui::vec2(42.0, 24.0))).clicked() {
-                                            arrow_val = val + 4 * ah + if ad { 16 } else { 0 };
+                                        if ui.add(btn.small().min_size(egui::vec2(40.0, 24.0))).clicked() {
+                                            arrow_val = val + 3 * ah + if ad { 15 } else { 0 };
                                         }
                                     }
                                     ui.label(egui::RichText::new("箭头头").small().color(pal.muted));
-                                    for (label, val) in [("实心", 0u8), ("开放", 1), ("空心", 2), ("圆点", 3)] {
+                                    for (label, val) in [("实心", 0u8), ("开放", 1), ("空心", 2), ("圆点", 3), ("锥形", 4)] {
                                         let btn = if ah == val {
                                             SoftButton::primary(label)
                                         } else {
                                             SoftButton::new(label)
                                         };
-                                        if ui.add(btn.small().min_size(egui::vec2(42.0, 24.0))).clicked() {
-                                            arrow_val = ap + 4 * val + if ad { 16 } else { 0 };
+                                        if ui.add(btn.small().min_size(egui::vec2(40.0, 24.0))).clicked() {
+                                            arrow_val = ap + 3 * val + if ad { 15 } else { 0 };
                                         }
                                     }
                                     let btn = if ad { SoftButton::primary("双向") } else { SoftButton::new("双向") };
-                                    if ui.add(btn.small().min_size(egui::vec2(42.0, 24.0))).clicked() {
-                                        arrow_val = ap + 4 * ah + if ad { 0 } else { 16 };
+                                    if ui.add(btn.small().min_size(egui::vec2(40.0, 24.0))).clicked() {
+                                        arrow_val = ap + 3 * ah + if ad { 0 } else { 15 };
                                     }
                                 }
                             });
