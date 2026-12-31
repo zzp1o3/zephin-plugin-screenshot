@@ -16,13 +16,15 @@ use eframe::egui::{
 use image::RgbaImage;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::core::BOOL;
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute,
+    DWMWA_CLOAK, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_TRANSITIONS_FORCEDISABLED,
+    DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetForegroundWindow, GetSystemMetrics, SM_CXCURSOR, SM_CYCURSOR, SWP_NOACTIVATE,
-    SWP_NOZORDER, SW_SHOW, SW_HIDE, SetForegroundWindow, SetWindowPos, ShowWindow,
+    GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId,
+    SM_CXCURSOR, SM_CYCURSOR, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, SW_HIDE, SetForegroundWindow,
+    SetWindowPos, ShowWindow,
 };
 use zephin_ui::theme::{palette, shadow_card};
 use zephin_ui::widgets::{SoftButton, tilt_slider};
@@ -65,6 +67,14 @@ fn swatches() -> [Color32; 9] {
         Color32::from_rgb(255, 255, 255),
         Color32::from_rgb(20, 20, 20),
     ]
+}
+
+/// 抓取指定坐标所在显示器（热备/聚焦窗口用），返回与 `capture_monitor_under_cursor` 一致的三元组。
+fn capture_monitor_at_point_xy(x: i32, y: i32) -> Result<((i32, i32), f32, RgbaImage), String> {
+    let m = zephin_capture::capture_monitor_at_point(x, y)?;
+    let img = RgbaImage::from_raw(m.width, m.height, m.rgba)
+        .ok_or_else(|| "抓屏结果尺寸不匹配".to_string())?;
+    Ok((m.origin, m.scale, img))
 }
 
 fn capture_monitor_under_cursor() -> Result<((i32, i32), f32, RgbaImage), String> {
@@ -111,6 +121,13 @@ pub fn run_overlay(mode: &str, warm: bool) -> i32 {
         std::thread::sleep(Duration::from_secs_f64(cfg.delay_secs.clamp(0.0, 30.0)));
     }
     let overlay_mode = overlay_mode_of(mode);
+    // 聚焦窗口截图：先抓住前台窗口（在覆盖层显示之前），取其所在显示器画面并预置选区。
+    let focus_target = if mode == "focused" {
+        foreground_focus_target()
+    } else {
+        None
+    };
+    let cap_point = focus_target.map(|(x, y, w, h)| (x + w / 2, y + h / 2));
     // 热备模式启动时不抓屏：按光标所在显示器把窗口建好并隐藏待机，
     // 宿主发来 `shot <mode>` 后再抓屏、刷新内容并显示（与 PixPin 常驻遮罩窗口一致）。
     let (origin, scale, image, logical_w, logical_h) = if warm {
@@ -123,7 +140,11 @@ pub fn run_overlay(mode: &str, warm: bool) -> i32 {
             None => ((0, 0), 1.0, RgbaImage::new(1, 1), 1280.0, 720.0),
         }
     } else {
-        let (origin, scale, image) = match capture_monitor_under_cursor() {
+        let captured = match cap_point {
+            Some((cx, cy)) => capture_monitor_at_point_xy(cx, cy),
+            None => capture_monitor_under_cursor(),
+        };
+        let (origin, scale, image) = match captured {
             Ok(v) => v,
             Err(err) => {
                 eprintln!("Zephin 截图: {err}");
@@ -178,7 +199,7 @@ pub fn run_overlay(mode: &str, warm: bool) -> i32 {
                     .name("zephin-warm-shot".into())
                     .spawn(move || warm_shot_reader(ctx, slot, busy, delay));
             }
-            Ok(Box::new(ShotApp::new(
+            let mut app = ShotApp::new(
                 &cc.egui_ctx,
                 image,
                 origin,
@@ -188,7 +209,11 @@ pub fn run_overlay(mode: &str, warm: bool) -> i32 {
                 warm,
                 slot_for_app,
                 busy_for_app,
-            )))
+            );
+            if let Some(rect) = focus_target {
+                app.apply_focus_rect(rect);
+            }
+            Ok(Box::new(app))
         }),
     ) {
         Ok(()) => 0,
@@ -205,6 +230,40 @@ struct WarmShot {
     scale: f32,
     image: RgbaImage,
     mode: OverlayMode,
+    /// 聚焦窗口截图：目标窗口的物理矩形（x, y, w, h），供选区预置。
+    focus_rect: Option<(i32, i32, i32, i32)>,
+}
+
+/// 当前前台窗口的物理像素矩形（DWM 可见边框，排除自身进程）。
+fn foreground_focus_target() -> Option<(i32, i32, i32, i32)> {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return None;
+        }
+        let mut pid = 0u32;
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == std::process::id() {
+            return None;
+        }
+        let mut rect = RECT::default();
+        let ext_ok = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut rect as *mut _ as *mut core::ffi::c_void,
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_ok();
+        if !ext_ok {
+            let _ = GetWindowRect(hwnd, &mut rect);
+        }
+        let w = rect.right - rect.left;
+        let h = rect.bottom - rect.top;
+        if w < 8 || h < 8 {
+            return None;
+        }
+        Some((rect.left, rect.top, w, h))
+    }
 }
 
 
@@ -245,19 +304,38 @@ fn warm_shot_reader(
         if delay_secs > 0.0 {
             std::thread::sleep(Duration::from_secs_f64(delay_secs.clamp(0.0, 30.0)));
         }
+        // 聚焦窗口：必须在本进程覆盖层显示前取前台窗口，矩形供预置选区。
+        let focus_rect = if mode_s == "focused" {
+            foreground_focus_target()
+        } else {
+            None
+        };
+        let cap_point = focus_rect.map(|(x, y, w, h)| (x + w / 2, y + h / 2));
         let cap = match warm_cap.as_ref() {
-            Some(wc) => match wc.capture_under_cursor() {
-                Ok(m) => {
-                    let img = RgbaImage::from_raw(m.width, m.height, m.rgba)
-                        .unwrap_or_else(|| RgbaImage::new(1, 1));
-                    Ok((m.origin, m.scale, img))
+            Some(wc) => {
+                let grabbed = match cap_point {
+                    Some((cx, cy)) => wc.capture_at_point(cx, cy),
+                    None => wc.capture_under_cursor(),
+                };
+                match grabbed {
+                    Ok(m) => {
+                        let img = RgbaImage::from_raw(m.width, m.height, m.rgba)
+                            .unwrap_or_else(|| RgbaImage::new(1, 1));
+                        Ok((m.origin, m.scale, img))
+                    }
+                    Err(e) => {
+                        eprintln!("Zephin 截图: 预热捕获失败，回退单次抓取: {e}");
+                        match cap_point {
+                            Some((cx, cy)) => capture_monitor_at_point_xy(cx, cy),
+                            None => capture_monitor_under_cursor(),
+                        }
+                    }
                 }
-                Err(e) => {
-                    eprintln!("Zephin 截图: 预热捕获失败，回退单次抓取: {e}");
-                    capture_monitor_under_cursor()
-                }
+            }
+            None => match cap_point {
+                Some((cx, cy)) => capture_monitor_at_point_xy(cx, cy),
+                None => capture_monitor_under_cursor(),
             },
-            None => capture_monitor_under_cursor(),
         };
         match cap {
             Ok((origin, scale, image)) => {
@@ -267,6 +345,7 @@ fn warm_shot_reader(
                         scale,
                         image,
                         mode: overlay_mode_of(mode_s),
+                        focus_rect,
                     });
                 }
                 ctx.request_repaint();
@@ -646,6 +725,27 @@ impl ShotApp {
         self.editing = None;
         self.next_number = 1;
         self.tool = Tool::Move;
+    }
+
+    /// 把物理像素矩形（聚焦窗口）换算为逻辑坐标并预置为当前选区。
+    fn apply_focus_rect(&mut self, rect: (i32, i32, i32, i32)) {
+        let (iw, ih) = self.img.dimensions();
+        if iw <= 8 || ih <= 8 {
+            return;
+        }
+        let scale = self.scale.max(0.1);
+        let lw = iw as f32 / scale;
+        let lh = ih as f32 / scale;
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(lw, lh));
+        let (x, y, w, h) = rect;
+        let lx0 = (x - self.origin.0) as f32 / scale;
+        let ly0 = (y - self.origin.1) as f32 / scale;
+        let lx1 = lx0 + w as f32 / scale;
+        let ly1 = ly0 + h as f32 / scale;
+        let sel = Rect::from_min_max(Pos2::new(lx0, ly0), Pos2::new(lx1, ly1)).intersect(screen);
+        if sel.width() > 8.0 && sel.height() > 8.0 {
+            self.apply_selection(sel);
+        }
     }
 
     /// 用系统 API 直接读光标位置并换算成界面坐标。
@@ -1382,9 +1482,11 @@ impl ShotApp {
 
     fn handle_pointer(&mut self, ui: &mut egui::Ui, screen: Rect) {
         if self.frozen {
+            crate::crosshair::set_active(false);
             return;
         }
         if self.editing.is_some() {
+            crate::crosshair::set_active(false);
             // 文字编辑中：点击输入框外才提交，避免误画
             let (p_pressed, p_pos) = ui.input(|i| {
                 (
@@ -1536,11 +1638,18 @@ impl ShotApp {
             ui.ctx().request_repaint();
         }
 
-        // 鼠标光标
-        if !over_toolbar {
-            let cursor = if self.selection.is_none() {
-                CursorIcon::Crosshair
-            } else if self.tool == Tool::Move {
+        // 鼠标光标：十字准星走原生 HCURSOR 子类（不依赖 winit 光标状态机），
+        // 其余形态（缩放/移动/默认）仍用 egui 光标。
+        let want_crosshair = !over_toolbar
+            && (self.selection.is_none()
+                || (self.tool != Tool::Move
+                    && pos
+                        .zip(self.selection)
+                        .map(|(p, sel)| sel.contains(p))
+                        .unwrap_or(false)));
+        crate::crosshair::set_active(want_crosshair);
+        if !over_toolbar && !want_crosshair {
+            let cursor = if self.tool == Tool::Move {
                 if let (Some(sel), Some(p)) = (self.selection, pos) {
                     match hit_handle(sel, p, 7.0) {
                         Some(Handle::TL | Handle::BR) => CursorIcon::ResizeNwSe,
@@ -1551,11 +1660,8 @@ impl ShotApp {
                         None => CursorIcon::Default,
                     }
                 } else {
-                    CursorIcon::Crosshair
+                    CursorIcon::Default
                 }
-            } else if self.selection.map(|s| s.contains(pos.unwrap_or(Pos2::ZERO))).unwrap_or(false)
-            {
-                CursorIcon::Crosshair
             } else {
                 CursorIcon::Default
             };
@@ -1824,29 +1930,11 @@ impl ShotApp {
         }
     }
 
-    fn park_offscreen(&mut self, hwnd: isize) {
-        if hwnd == 0 {
-            return;
-        }
-        let (w, h) = self.phys_win.map(|p| (p.2, p.3)).unwrap_or((2, 2));
-        unsafe {
-            let _ = SetWindowPos(
-                HWND(hwnd as *mut core::ffi::c_void),
-                None,
-                OFFSCREEN_X,
-                OFFSCREEN_Y,
-                w,
-                h,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-        }
-        self.phys_win = Some((OFFSCREEN_X, OFFSCREEN_Y, w, h));
-    }
-
     fn hide_window_now(&mut self) {
         if self.hwnd_cache != 0 {
             if self.warm {
-                self.park_offscreen(self.hwnd_cache);
+                // 热备：窗口留在原位，仅用 DWM cloak 隐藏，省掉搬移与重新布局。
+                set_cloaked(self.hwnd_cache, true);
             } else {
                 unsafe {
                     let _ = ShowWindow(HWND(self.hwnd_cache as *mut core::ffi::c_void), SW_HIDE);
@@ -1860,7 +1948,7 @@ impl ShotApp {
             let hwnd = self.hwnd_cache;
             if self.warm {
                 let (x, y, w, h) = self.onscreen_geom;
-                if w > 0 && h > 0 {
+                if w > 0 && h > 0 && self.phys_win != Some((x, y, w, h)) {
                     unsafe {
                         let _ = SetWindowPos(
                             HWND(hwnd as *mut core::ffi::c_void),
@@ -1874,6 +1962,7 @@ impl ShotApp {
                     }
                     self.phys_win = Some((x, y, w, h));
                 }
+                set_cloaked(hwnd, false);
                 self.active = true;
                 self.focus_until = Some(Instant::now() + Duration::from_millis(900));
                 unsafe {
@@ -1902,7 +1991,8 @@ impl ShotApp {
     fn enter_idle(&mut self, ctx: &egui::Context) {
         let hwnd = self.hwnd_cache;
         if hwnd != 0 {
-            self.park_offscreen(hwnd);
+            // 留在上次的显示器位置并 cloak，下次热键无需搬窗/重建布局。
+            set_cloaked(hwnd, true);
         }
         self.reveal_pending = false;
         self.active = false;
@@ -1941,31 +2031,7 @@ impl ShotApp {
         let Some(shot) = self.pending_shot.take() else {
             return;
         };
-        let iw = shot.image.width() as f32;
-        let ih = shot.image.height() as f32;
-        let scale = shot.scale.max(0.25);
-        let want = egui::vec2(iw / scale, ih / scale);
-        let have = ui.max_rect().size();
-        if (have.x - want.x).abs() > 1.5 || (have.y - want.y).abs() > 1.5 {
-            let target = (OFFSCREEN_X, OFFSCREEN_Y, iw as i32, ih as i32);
-            if self.phys_win != Some(target) && hwnd != 0 {
-                unsafe {
-                    let _ = SetWindowPos(
-                        HWND(hwnd as *mut core::ffi::c_void),
-                        None,
-                        target.0,
-                        target.1,
-                        target.2,
-                        target.3,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
-                }
-                self.phys_win = Some(target);
-            }
-            self.pending_shot = Some(shot);
-            ctx.request_repaint_after(Duration::from_millis(4));
-            return;
-        }
+        let _ = ui;
         self.apply_shot(ctx, hwnd, shot);
     }
 
@@ -1975,6 +2041,7 @@ impl ShotApp {
             scale,
             image,
             mode,
+            focus_rect,
         } = shot;
         let (w, h) = image.dimensions();
         // 截图数据 alpha 全不透明：走 premultiplied 构造省掉逐像素预乘
@@ -2047,13 +2114,35 @@ impl ShotApp {
                 self.prev_foreground = fg.0 as isize;
             }
         }
-        // 窗口留在屏幕外：本帧画好新内容并 swap，下一帧开头等智能选区就绪后再搬上屏幕
-        self.onscreen_geom = (origin.0, origin.1, w as i32, h as i32);
-        if self.phys_win.map(|p| p.0) != Some(OFFSCREEN_X) {
-            self.park_offscreen(hwnd);
+        if let Some(rect) = focus_rect {
+            self.apply_focus_rect(rect);
+        }
+        // 热备显示路径：保持窗口原位并用 cloak 隐藏；只有分辨率/显示器变化时才在
+        // cloak 期间搬移+改尺寸（多给一帧布局），内容就绪即直接解除 cloak 显形，
+        // 不再等待 UIA 智能选区（异步到达后再更新选区高亮）。
+        let target_geom = (origin.0, origin.1, w as i32, h as i32);
+        self.onscreen_geom = target_geom;
+        if hwnd != 0 {
+            set_cloaked(hwnd, true);
+            if self.phys_win != Some(target_geom) {
+                unsafe {
+                    let _ = SetWindowPos(
+                        HWND(hwnd as *mut core::ffi::c_void),
+                        None,
+                        target_geom.0,
+                        target_geom.1,
+                        target_geom.2,
+                        target_geom.3,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+                self.phys_win = Some(target_geom);
+                self.reveal_after = self.pass_no + 2;
+            } else {
+                self.reveal_after = self.pass_no + 1;
+            }
         }
         self.reveal_pending = true;
-        self.reveal_after = self.pass_no + 1;
         ctx.request_repaint();
     }
 
@@ -2562,6 +2651,9 @@ impl eframe::App for ShotApp {
         let ctx = ui.ctx().clone();
         let hwnd = self.hwnd_cache_or_frame(frame);
         self.hwnd_cache = hwnd;
+        if hwnd != 0 {
+            crate::crosshair::install(hwnd);
+        }
         self.pass_no = self.pass_no.wrapping_add(1);
         // 关闭本窗口的 DWM 打开/关闭过渡动画（否则窗口首次出现会有淡入/缩放动画）
         if !self.transitions_disabled && hwnd != 0 {
@@ -2573,41 +2665,16 @@ impl eframe::App for ShotApp {
             // 就绪，再把窗口整体搬到目标显示器上（瞬时显形，无 Show/动画/空窗）。
             self.pump_warm_shot(ui, &ctx, hwnd);
             if self.reveal_pending && hwnd != 0 && self.pass_no >= self.reveal_after {
-                let timed_out = self
-                    .smart_wait_since
-                    .is_some_and(|t| t.elapsed() > Duration::from_millis(280));
-                let settled = self.smart_settled
-                    || self.smart_mode != SmartMode::SubElement
-                    || self.selection.is_some()
-                    || self.mode == OverlayMode::Fullscreen
-                    || timed_out;
-                if settled {
-                    let (x, y, w, h) = self.onscreen_geom;
-                    if w > 0 && h > 0 {
-                        unsafe {
-                            let _ = SetWindowPos(
-                                HWND(hwnd as *mut core::ffi::c_void),
-                                None,
-                                x,
-                                y,
-                                w,
-                                h,
-                                SWP_NOZORDER | SWP_NOACTIVATE,
-                            );
-                        }
-                        self.phys_win = Some((x, y, w, h));
-                    }
-                    self.reveal_pending = false;
-                    self.active = true;
-                    self.focus_until = Some(Instant::now() + Duration::from_millis(900));
-                    ctx.send_viewport_cmd(ViewportCommand::Focus);
-                    unsafe {
-                        let _ = SetForegroundWindow(HWND(hwnd as *mut core::ffi::c_void));
-                    }
-                    ctx.request_repaint();
-                } else {
-                    ctx.request_repaint_after(Duration::from_millis(4));
+                // 内容已在 cloak 下完成一帧 swap：立即显形，不等待 UIA。
+                set_cloaked(hwnd, false);
+                self.reveal_pending = false;
+                self.active = true;
+                self.focus_until = Some(Instant::now() + Duration::from_millis(900));
+                ctx.send_viewport_cmd(ViewportCommand::Focus);
+                unsafe {
+                    let _ = SetForegroundWindow(HWND(hwnd as *mut core::ffi::c_void));
                 }
+                ctx.request_repaint();
             }
             if self.reveal_pending {
                 ctx.request_repaint();
@@ -2822,6 +2889,19 @@ impl eframe::App for ShotApp {
         }
 
         if !self.frozen && self.editing.is_none() {
+            if self.cfg.crosshair_guides {
+                if let Some(p) = pointer_pos {
+                    let over_tb = self.toolbar_rect.contains(p);
+                    let on_sel_tool = self.tool != Tool::Move
+                        && self
+                            .selection
+                            .map(|s| s.contains(p))
+                            .unwrap_or(false);
+                    if !over_tb && screen.contains(p) && (self.selection.is_none() || on_sel_tool) {
+                        crate::crosshair::draw_guides(&painter, screen, p, 9.0);
+                    }
+                }
+            }
             self.draw_magnifier(&painter, screen, pointer_pos);
         }
 

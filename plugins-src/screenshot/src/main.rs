@@ -4,6 +4,7 @@
 
 mod annot;
 mod audio;
+mod crosshair;
 mod cursor;
 mod overlay;
 mod pin;
@@ -43,6 +44,8 @@ pub(crate) struct ShotConfig {
     pub smart_mode: String,
     #[serde(default = "default_scroll_interval")]
     pub scroll_interval_ms: u32,
+    #[serde(default = "default_crosshair_guides")]
+    pub crosshair_guides: bool,
 }
 
 fn default_smart_mode() -> String {
@@ -50,6 +53,9 @@ fn default_smart_mode() -> String {
 }
 fn default_scroll_interval() -> u32 {
     380
+}
+fn default_crosshair_guides() -> bool {
+    true
 }
 
 fn default_rec_fps() -> u32 {
@@ -82,6 +88,7 @@ impl Default for ShotConfig {
             record_audio: "none".to_string(),
             smart_mode: "window_sub_element".to_string(),
             scroll_interval_ms: 380,
+            crosshair_guides: true,
         }
     }
 }
@@ -99,6 +106,7 @@ struct Settings {
     record_audio: String,
     smart_mode: String,
     scroll_interval_ms: u32,
+    crosshair_guides: bool,
 }
 
 impl Default for Settings {
@@ -115,6 +123,7 @@ impl Default for Settings {
             record_audio: "none".to_string(),
             smart_mode: "window_sub_element".to_string(),
             scroll_interval_ms: 380,
+            crosshair_guides: true,
         }
     }
 }
@@ -167,6 +176,10 @@ impl Settings {
             .and_then(Value::as_u64)
             .unwrap_or(380)
             .clamp(120, 1000) as u32;
+        s.crosshair_guides = v
+            .get("crosshair_guides")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
         s
     }
 
@@ -192,6 +205,7 @@ impl Settings {
             record_audio: self.record_audio.clone(),
             smart_mode: self.smart_mode.clone(),
             scroll_interval_ms: self.scroll_interval_ms,
+            crosshair_guides: self.crosshair_guides,
         }
     }
 }
@@ -498,6 +512,7 @@ impl Runner {
             "record_audio": cfg.record_audio,
             "smart_mode": cfg.smart_mode,
             "scroll_interval_ms": cfg.scroll_interval_ms,
+            "crosshair_guides": cfg.crosshair_guides,
         }))
         .map_err(|e| e.to_string())
     }
@@ -613,6 +628,7 @@ impl Runner {
             "fullscreen" => "整屏截图已启动".into(),
             "record" => "录屏选区已启动，框选/点击窗口后点「录制」".into(),
             "scroll" => "滚动长截图已启动，选择区域后自动滚动拼接".into(),
+            "focused" => "聚焦窗口截图已启动".into(),
             _ => "截图已启动，拖动选择区域".into(),
         })
     }
@@ -653,6 +669,19 @@ impl Runner {
                 Ok(message) => json!({ "ok": true, "message": message }),
                 Err(err) => json!({ "ok": false, "message": err }),
             },
+            "capture_focused_window" => {
+                self.poll_children();
+                if !self.children.is_empty() {
+                    json!({ "ok": true, "message": "截图窗口已打开" })
+                } else if self.warm_shot("focused") {
+                    json!({ "ok": true, "message": "聚焦窗口截图已启动" })
+                } else {
+                    match self.spawn_overlay("focused") {
+                        Ok(message) => json!({ "ok": true, "message": message }),
+                        Err(err) => json!({ "ok": false, "message": err }),
+                    }
+                }
+            }
             "selftest" => selftest_json(&self.settings),
             other => json!({ "ok": false, "message": format!("未知命令: {other}") }),
         }
