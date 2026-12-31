@@ -169,6 +169,8 @@ pub struct Annotation {
     pub mosaic_block: f32,
     /// 聚光灯形状：0 椭圆 / 1 矩形 / 2 圆角矩形 / 3 手绘
     pub spot_shape: u8,
+    /// 元素整体透明度（0~1），对所有元素（含文字、水印、聚光等）统一生效
+    pub opacity: f32,
 }
 
 impl Annotation {
@@ -196,6 +198,7 @@ impl Annotation {
             radius: 0.0,
             mosaic_block: 0.0,
             spot_shape: 0,
+            opacity: 1.0,
         }
     }
 }
@@ -1100,6 +1103,10 @@ impl Annotation {
     }
 
     pub fn paint(&self, painter: &egui::Painter, base: &RgbaImage, win_rect: Rect) {
+        // 统一透明度：在独立克隆的 painter 上乘透明度，所有图元（含文字/水印/聚光）一并变淡
+        let mut faded = painter.clone();
+        faded.multiply_opacity(self.opacity.clamp(0.0, 1.0));
+        let painter = &faded;
         let stroke = Stroke::new(self.width.max(1.0), self.color);
         let pivot = self.pivot(painter);
         let rot = self.rotation;

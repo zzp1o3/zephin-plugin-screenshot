@@ -31,7 +31,7 @@ use crate::smart::SmartSelector;
 use crate::{ShotConfig, default_save_dir, expand_env};
 
 const TOOLBAR_W: f32 = 1040.0;
-const TOOLBAR_H_EST: f32 = 190.0;
+const TOOLBAR_H_EST: f32 = 240.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OverlayMode {
@@ -573,8 +573,20 @@ struct ShotApp {
     ocr_text: String,
     ocr_panel: bool,
     annotations: Vec<Annotation>,
-    /// 当前选中的标注元素（Move 工具点击元素线条/区域选中）
+    /// 当前选中的标注元素（主选中，多选时为首个）
     selected_ann: Option<usize>,
+    /// 多选附加的元素索引（不含 selected_ann）
+    multi_sel: Vec<usize>,
+    /// 多选整体拖动：(按下时各选中元素快照, 起始指针)
+    group_drag: Option<(Vec<(usize, Annotation)>, Pos2)>,
+    /// Ctrl 拖动框选元素矩形：(起点, 当前点)
+    ann_marquee: Option<(Pos2, Pos2)>,
+    /// 内部元素剪贴板
+    ann_clipboard: Vec<Annotation>,
+    /// 新绘制元素的默认透明度
+    opacity: f32,
+    /// 透明度滑杆是否已在本次拖动中压入撤销点
+    opacity_edit_active: bool,
     /// 正在拖动标注： (元素索引, 上一次指针位置)
     ann_drag: Option<(usize, Pos2)>,
     /// 正在通过 8 向手柄缩放标注： (元素索引, 手柄, 原始外接框, 起始指针, 原始标注副本)
@@ -600,6 +612,8 @@ struct ShotApp {
     shown: bool,
     hwnd_cache: isize,
     focus_until: Option<Instant>,
+    /// 非绘制的测量用 egui Context（对齐/粘贴/碰撞测量）
+    measure_ctx: Option<egui::Context>,
 }
 
 impl ShotApp {
@@ -692,6 +706,12 @@ impl ShotApp {
             ocr_panel: false,
             annotations: Vec::new(),
             selected_ann: None,
+            multi_sel: Vec::new(),
+            group_drag: None,
+            ann_marquee: None,
+            ann_clipboard: Vec::new(),
+            opacity: 1.0,
+            opacity_edit_active: false,
             ann_drag: None,
             ann_resize: None,
             ann_node: None,
@@ -713,6 +733,7 @@ impl ShotApp {
             shown: false,
             hwnd_cache: 0,
             focus_until: None,
+            measure_ctx: None,
         }
     }
 
@@ -723,6 +744,9 @@ impl ShotApp {
 
     fn undo(&mut self) {
         self.selected_ann = None;
+        self.multi_sel.clear();
+        self.group_drag = None;
+        self.ann_marquee = None;
         self.ann_drag = None;
         self.ann_resize = None;
         if let Some(prev) = self.undo_stack.pop() {
@@ -733,6 +757,9 @@ impl ShotApp {
 
     fn redo(&mut self) {
         self.selected_ann = None;
+        self.multi_sel.clear();
+        self.group_drag = None;
+        self.ann_marquee = None;
         self.ann_drag = None;
         self.ann_resize = None;
         if let Some(next) = self.redo_stack.pop() {
@@ -747,6 +774,9 @@ impl ShotApp {
         }
         if tool != Tool::Move {
             self.selected_ann = None;
+            self.multi_sel.clear();
+            self.group_drag = None;
+            self.ann_marquee = None;
             self.ann_drag = None;
         }
         self.tool = tool;
@@ -762,6 +792,9 @@ impl ShotApp {
         self.smart_anim = None;
         self.annotations.clear();
         self.selected_ann = None;
+        self.multi_sel.clear();
+        self.group_drag = None;
+        self.ann_marquee = None;
         self.ann_drag = None;
         self.ann_resize = None;
         self.undo_stack.clear();
@@ -931,6 +964,7 @@ impl ShotApp {
             radius: self.radius,
             mosaic_block: self.mosaic_block,
             spot_shape: self.spotlight_kind,
+            opacity: self.opacity,
         })
     }
 
@@ -1115,6 +1149,337 @@ impl ShotApp {
         self.recent_colors.truncate(8);
     }
 
+    /// 所有选中元素索引（升序去重，主选中 + 多选）。
+    fn selected_indices(&self) -> Vec<usize> {
+        let mut v = Vec::new();
+        if let Some(p) = self.selected_ann {
+            if p < self.annotations.len() {
+                v.push(p);
+            }
+        }
+        for i in &self.multi_sel {
+            if *i < self.annotations.len() && !v.contains(i) {
+                v.push(*i);
+            }
+        }
+        v.sort_unstable();
+        v
+    }
+
+    fn clear_ann_selection(&mut self) {
+        self.selected_ann = None;
+        self.multi_sel.clear();
+        self.group_drag = None;
+        self.ann_marquee = None;
+        self.ann_drag = None;
+        self.ann_resize = None;
+        self.ann_node = None;
+        self.ann_rotate = None;
+    }
+
+    fn set_single_selection(&mut self, idx: usize) {
+        self.selected_ann = Some(idx);
+        self.multi_sel.clear();
+        self.group_drag = None;
+        self.ann_marquee = None;
+        self.ann_drag = None;
+        self.ann_resize = None;
+        self.ann_node = None;
+        self.ann_rotate = None;
+    }
+
+    fn is_ann_selected(&self, idx: usize) -> bool {
+        self.selected_ann == Some(idx) || self.multi_sel.contains(&idx)
+    }
+
+    fn is_ann_selected_hit(&self, p: Pos2, painter: &egui::Painter) -> bool {
+        self.selected_indices()
+            .iter()
+            .any(|i| self.annotations.get(*i).is_some_and(|a| a.hit_test(p, painter)))
+    }
+
+    /// Shift 点击：在选中集合里加入/移除某个元素。
+    fn toggle_ann_selection(&mut self, idx: usize) {
+        if self.selected_ann == Some(idx) {
+            if let Some(next) = self.multi_sel.pop() {
+                self.selected_ann = Some(next);
+            } else {
+                self.selected_ann = None;
+            }
+        } else if self.multi_sel.contains(&idx) {
+            self.multi_sel.retain(|i| *i != idx);
+        } else if self.selected_ann.is_none() {
+            self.selected_ann = Some(idx);
+        } else {
+            self.multi_sel.push(idx);
+        }
+        self.group_drag = None;
+        self.ann_drag = None;
+        self.ann_resize = None;
+        self.ann_node = None;
+        self.ann_rotate = None;
+    }
+
+    /// 复制选中元素到内部剪贴板。
+    fn copy_selected(&mut self) {
+        let ids = self.selected_indices();
+        if ids.is_empty() {
+            return;
+        }
+        self.ann_clipboard = ids
+            .iter()
+            .filter_map(|i| self.annotations.get(*i).cloned())
+            .collect();
+        self.show_toast(format!("已复制 {} 个元素", self.ann_clipboard.len()), false);
+    }
+
+    /// 粘贴/副本：复制剪贴板元素，偏移后加入并选中。
+    fn paste_clipboard(&mut self, offset: f32) {
+        if self.ann_clipboard.is_empty() {
+            return;
+        }
+        self.push_undo();
+        let sel = self.selection;
+        let painter = self.measure_painter();
+        let mut added = Vec::new();
+        for src in self.ann_clipboard.clone() {
+            let mut ann = src;
+            let mut delta = egui::vec2(offset, offset);
+            let b = ann.bounds(&painter);
+            if let Some(sel) = sel {
+                if b.right() + delta.x > sel.right() - 4.0 {
+                    delta.x = (sel.right() - 4.0) - b.right();
+                }
+                if b.bottom() + delta.y > sel.bottom() - 4.0 {
+                    delta.y = (sel.bottom() - 4.0) - b.bottom();
+                }
+            }
+            ann.translate(delta);
+            added.push(ann);
+        }
+        let base = self.annotations.len();
+        self.annotations.extend(added);
+        if self.annotations.len() > base {
+            self.selected_ann = Some(base);
+            self.multi_sel = (base + 1..self.annotations.len()).collect();
+        }
+    }
+
+    fn measure_painter(&self) -> egui::Painter {
+        self.measure_ctx
+            .as_ref()
+            .map(|c| {
+                c.layer_painter(egui::LayerId::new(
+                    egui::Order::Background,
+                    egui::Id::new("zephin_ann_measure"),
+                ))
+            })
+            .unwrap_or_else(|| {
+                // 兜底：在无 Context 时不应发生（ui 中会注入 ctx）
+                panic!("missing egui context for annotation measuring")
+            })
+    }
+
+    /// 删除所有选中元素（一次撤销）。
+    fn delete_selected(&mut self) {
+        let mut ids = self.selected_indices();
+        if ids.is_empty() {
+            return;
+        }
+        self.push_undo();
+        ids.sort_unstable();
+        for i in ids.into_iter().rev() {
+            if i < self.annotations.len() {
+                self.annotations.remove(i);
+            }
+        }
+        self.selected_ann = None;
+        self.multi_sel.clear();
+        self.group_drag = None;
+        self.ann_drag = None;
+        self.ann_resize = None;
+        self.ann_node = None;
+        self.ann_rotate = None;
+    }
+
+    /// 层级调整：0 上移一层 / 1 下移一层 / 2 置顶 / 3 置底。
+    fn layer_selected(&mut self, action: u8) {
+        let ids = self.selected_indices();
+        if ids.is_empty() || self.annotations.len() <= 1 {
+            return;
+        }
+        let n = self.annotations.len();
+        match action {
+            2 | 3 => {
+                self.push_undo();
+                let mut picked = Vec::new();
+                let mut rest = Vec::new();
+                for (i, a) in std::mem::take(&mut self.annotations).into_iter().enumerate() {
+                    if ids.contains(&i) {
+                        picked.push(a);
+                    } else {
+                        rest.push(a);
+                    }
+                }
+                let count = picked.len();
+                if action == 2 {
+                    let base = rest.len();
+                    rest.extend(picked);
+                    self.annotations = rest;
+                    self.selected_ann = Some(base);
+                    self.multi_sel = (base + 1..base + count).collect();
+                } else {
+                    picked.extend(rest);
+                    self.annotations = picked;
+                    self.selected_ann = Some(0);
+                    self.multi_sel = (1..count).collect();
+                }
+            }
+            0 | 1 => {
+                let mut old_sel = vec![false; n];
+                for i in &ids {
+                    old_sel[*i] = true;
+                }
+                let upward = action == 0;
+                let mut arr = self.annotations.clone();
+                if upward {
+                    for i in (0..n.saturating_sub(1)).rev() {
+                        if old_sel[i] && !old_sel[i + 1] {
+                            arr.swap(i, i + 1);
+                        }
+                    }
+                } else {
+                    for i in 1..n {
+                        if old_sel[i] && !old_sel[i - 1] {
+                            arr.swap(i, i - 1);
+                        }
+                    }
+                }
+                // 根据相同交换规则跟踪每个选中元素的索引变化
+                let mut new_pos: Vec<usize> = (0..n).collect();
+                if upward {
+                    for i in (0..n.saturating_sub(1)).rev() {
+                        if old_sel[i] && !old_sel[i + 1] {
+                            new_pos.swap(i, i + 1);
+                        }
+                    }
+                } else {
+                    for i in 1..n {
+                        if old_sel[i] && !old_sel[i - 1] {
+                            new_pos.swap(i, i - 1);
+                        }
+                    }
+                }
+                let mut new_ids: Vec<usize> = ids.iter().map(|i| new_pos[*i]).collect();
+                new_ids.sort_unstable();
+                self.push_undo();
+                self.annotations = arr;
+                if !new_ids.is_empty() {
+                    self.selected_ann = Some(new_ids[0]);
+                    self.multi_sel = new_ids[1..].to_vec();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 对齐/分布：0 左 1 水平居中 2 右 3 顶 4 垂直居中 5 底 6 水平等距 7 垂直等距。
+    fn align_selected(&mut self, mode: u8) {
+        let ids = self.selected_indices();
+        if ids.len() < 2 {
+            return;
+        }
+        let painter = self.measure_painter();
+        let rects: Vec<Rect> = ids
+            .iter()
+            .map(|i| self.annotations[*i].bounds(&painter))
+            .collect();
+        self.push_undo();
+        match mode {
+            0 => {
+                let left = rects.iter().map(|r| r.left()).fold(f32::INFINITY, f32::min);
+                for (k, idx) in ids.iter().enumerate() {
+                    let d = egui::vec2(left - rects[k].left(), 0.0);
+                    if d != egui::Vec2::ZERO {
+                        self.annotations[*idx].translate(d);
+                    }
+                }
+            }
+            1 => {
+                let cx = rects.iter().map(|r| r.center().x).sum::<f32>() / rects.len() as f32;
+                for (k, idx) in ids.iter().enumerate() {
+                    let d = egui::vec2(cx - rects[k].center().x, 0.0);
+                    if d != egui::Vec2::ZERO {
+                        self.annotations[*idx].translate(d);
+                    }
+                }
+            }
+            2 => {
+                let right = rects.iter().map(|r| r.right()).fold(f32::NEG_INFINITY, f32::max);
+                for (k, idx) in ids.iter().enumerate() {
+                    let d = egui::vec2(right - rects[k].right(), 0.0);
+                    if d != egui::Vec2::ZERO {
+                        self.annotations[*idx].translate(d);
+                    }
+                }
+            }
+            3 => {
+                let top = rects.iter().map(|r| r.top()).fold(f32::INFINITY, f32::min);
+                for (k, idx) in ids.iter().enumerate() {
+                    let d = egui::vec2(0.0, top - rects[k].top());
+                    if d != egui::Vec2::ZERO {
+                        self.annotations[*idx].translate(d);
+                    }
+                }
+            }
+            4 => {
+                let cy = rects.iter().map(|r| r.center().y).sum::<f32>() / rects.len() as f32;
+                for (k, idx) in ids.iter().enumerate() {
+                    let d = egui::vec2(0.0, cy - rects[k].center().y);
+                    if d != egui::Vec2::ZERO {
+                        self.annotations[*idx].translate(d);
+                    }
+                }
+            }
+            5 => {
+                let bottom = rects.iter().map(|r| r.bottom()).fold(f32::NEG_INFINITY, f32::max);
+                for (k, idx) in ids.iter().enumerate() {
+                    let d = egui::vec2(0.0, bottom - rects[k].bottom());
+                    if d != egui::Vec2::ZERO {
+                        self.annotations[*idx].translate(d);
+                    }
+                }
+            }
+            6 | 7 => {
+                let horizontal = mode == 6;
+                let mut order: Vec<usize> = (0..ids.len()).collect();
+                order.sort_by(|a, b| {
+                    let ca = if horizontal { rects[*a].center().x } else { rects[*a].center().y };
+                    let cb = if horizontal { rects[*b].center().x } else { rects[*b].center().y };
+                    ca.partial_cmp(&cb).unwrap_or(std::cmp::Ordering::Equal)
+                });
+                let first = order[0];
+                let last = *order.last().unwrap();
+                let a0 = if horizontal { rects[first].center().x } else { rects[first].center().y };
+                let a1 = if horizontal { rects[last].center().x } else { rects[last].center().y };
+                let steps = (order.len() - 1) as f32;
+                for (k, oi) in order.iter().enumerate() {
+                    let target = a0 + (a1 - a0) * k as f32 / steps;
+                    let cur = if horizontal { rects[*oi].center().x } else { rects[*oi].center().y };
+                    let d = if horizontal {
+                        egui::vec2(target - cur, 0.0)
+                    } else {
+                        egui::vec2(0.0, target - cur)
+                    };
+                    if d != egui::Vec2::ZERO {
+                        self.annotations[ids[*oi]].translate(d);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn commit_text(&mut self) {
         if let Some(edit) = self.editing.take() {
             self.finish_text_edit(edit);
@@ -1137,6 +1502,7 @@ impl ShotApp {
             self.push_undo();
             self.annotations.remove(i);
             self.selected_ann = None;
+            self.multi_sel.clear();
         }
     }
 
@@ -1809,8 +2175,32 @@ impl ShotApp {
         }
 
         if ctrl && pressed(egui::Key::C) {
+            if !self.selected_indices().is_empty() {
+                self.copy_selected();
+                return;
+            }
             self.begin_export(ExportKind::Copy, ctx);
             return;
+        }
+        if ctrl && pressed(egui::Key::V) {
+            if !self.ann_clipboard.is_empty() {
+                self.paste_clipboard(14.0);
+                return;
+            }
+        }
+        if ctrl && pressed(egui::Key::D) {
+            if !self.selected_indices().is_empty() {
+                self.copy_selected();
+                self.paste_clipboard(14.0);
+                return;
+            }
+        }
+        if ctrl && pressed(egui::Key::A) {
+            if !self.annotations.is_empty() {
+                self.selected_ann = Some(0);
+                self.multi_sel = (1..self.annotations.len()).collect();
+                return;
+            }
         }
         if ctrl && pressed(egui::Key::S) {
             self.begin_export(ExportKind::Save, ctx);
@@ -1829,7 +2219,11 @@ impl ShotApp {
             return;
         }
         if pressed(egui::Key::Escape) {
-            if self.ann_rotate.is_some() {
+            if self.ann_marquee.is_some() {
+                self.ann_marquee = None;
+            } else if self.group_drag.is_some() {
+                self.group_drag = None;
+            } else if self.ann_rotate.is_some() {
                 self.ann_rotate = None;
             } else if self.ann_node.is_some() {
                 self.ann_node = None;
@@ -1840,26 +2234,21 @@ impl ShotApp {
             } else if self.sel_drag.is_some() || self.drawing.is_some() {
                 self.sel_drag = None;
                 self.drawing = None;
-            } else if self.selected_ann.is_some() {
-                self.selected_ann = None;
+            } else if self.selected_ann.is_some() || !self.multi_sel.is_empty() {
+                self.clear_ann_selection();
             } else {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
             return;
         }
         if pressed(egui::Key::Delete) || pressed(egui::Key::Backspace) {
-            if let Some(i) = self.selected_ann.take() {
-                if i < self.annotations.len() {
-                    self.push_undo();
-                    self.annotations.remove(i);
-                    self.ann_drag = None;
-                }
-            }
+            self.delete_selected();
             return;
         }
-        // 方向键微调选中元素：1px，Shift+方向键 10px（拖手柄时的精确补充）
-        if let Some(idx) = self.selected_ann {
-            if idx < self.annotations.len() {
+        // 方向键微调所有选中元素：1px，Shift+方向键 10px（拖手柄时的精确补充）
+        {
+            let ids = self.selected_indices();
+            if !ids.is_empty() {
                 let step = if shift { 10.0 } else { 1.0 };
                 let mut d = egui::vec2(0.0, 0.0);
                 if pressed(egui::Key::ArrowLeft) {
@@ -1879,25 +2268,30 @@ impl ShotApp {
                         egui::Order::Background,
                         egui::Id::new("zephin_nudge_measure"),
                     ));
-                    let bounds = self.annotations[idx].bounds(&painter);
+                    let mut union = Rect::NOTHING;
+                    for idx in &ids {
+                        union = union.union(self.annotations[*idx].bounds(&painter));
+                    }
                     let mut delta = d;
                     if let Some(sel) = self.selection {
-                        if bounds.left() + delta.x < sel.left() {
-                            delta.x = sel.left() - bounds.left();
+                        if union.left() + delta.x < sel.left() {
+                            delta.x = sel.left() - union.left();
                         }
-                        if bounds.right() + delta.x > sel.right() {
-                            delta.x = sel.right() - bounds.right();
+                        if union.right() + delta.x > sel.right() {
+                            delta.x = sel.right() - union.right();
                         }
-                        if bounds.top() + delta.y < sel.top() {
-                            delta.y = sel.top() - bounds.top();
+                        if union.top() + delta.y < sel.top() {
+                            delta.y = sel.top() - union.top();
                         }
-                        if bounds.bottom() + delta.y > sel.bottom() {
-                            delta.y = sel.bottom() - bounds.bottom();
+                        if union.bottom() + delta.y > sel.bottom() {
+                            delta.y = sel.bottom() - union.bottom();
                         }
                     }
                     if delta != egui::vec2(0.0, 0.0) {
                         self.push_undo();
-                        self.annotations[idx].translate(delta);
+                        for idx in &ids {
+                            self.annotations[*idx].translate(delta);
+                        }
                     }
                     return;
                 }
@@ -2179,7 +2573,8 @@ impl ShotApp {
                 if let (Some(sel), Some(p)) = (self.selection, pos) {
                     // 1) 已选元素：旋转手柄 / 节点手柄 / 8 向缩放手柄（均按元素旋转后的位置判定）
                     let painter = ui.painter().clone();
-                    let ann_handle_cursor = self.selected_ann.and_then(|idx| {
+                    let single_sel = self.multi_sel.is_empty();
+                    let ann_handle_cursor = if !single_sel { None } else { self.selected_ann.and_then(|idx| {
                         let ann = self.annotations.get(idx)?;
                         let lb = ann.local_bounds(&painter);
                         let pivot = ann.pivot(&painter);
@@ -2203,19 +2598,15 @@ impl ShotApp {
                             AnnHandle::L | AnnHandle::R => CursorIcon::ResizeHorizontal,
                             AnnHandle::T | AnnHandle::B => CursorIcon::ResizeVertical,
                         })
-                    });
+                    }) };
                     if let Some(c) = ann_handle_cursor {
                         c
-                    } else if self.selected_ann.is_some_and(|idx| {
-                        self.annotations
-                            .get(idx)
-                            .is_some_and(|ann| ann.hit_test(p, &ui.painter().clone()))
-                    }) {
+                    } else if self.is_ann_selected_hit(p, &painter) {
                         // 2) 悬停在已选元素本体上：移动光标
                         CursorIcon::Move
-                    } else if self.selected_ann.is_none()
+                    } else if self.selected_indices().is_empty()
                         && self.annotations.iter().rev().any(|ann| {
-                            sel.contains(p) && ann.hit_test(p, &ui.painter().clone())
+                            sel.contains(p) && ann.hit_test(p, &painter)
                         })
                     {
                         // 3) 未选中但悬停在任意标注元素上：提示可拖动
@@ -2268,12 +2659,13 @@ impl ShotApp {
                                 })
                                 .map(|(i, _)| i)
                             {
-                                self.selected_ann = Some(idx);
+                                self.set_single_selection(idx);
                                 self.start_edit_existing(idx);
                                 return;
                             }
                         }
-                        // 先检测已选元素的旋转手柄，再检测节点手柄 / 8 向缩放手柄
+                        // 先检测已选元素的旋转手柄，再检测节点手柄 / 8 向缩放手柄（多选时不显示单元素手柄）
+                        if self.multi_sel.is_empty() {
                         if let Some(idx) = self.selected_ann {
                             let rot_hit = self.annotations.get(idx).and_then(|ann| {
                                 let rh = rotation_handle_pos(ann, &painter);
@@ -2330,7 +2722,8 @@ impl ShotApp {
                                 return;
                             }
                         }
-                        // 再命中已有标注（按实际线条/可见区域），命中则选中并准备拖动
+                        }
+                        // 再命中已有标注（按实际线条/可见区域），命中则选中并准备拖动（Shift 点选/取消，多选整体拖动）
                         if sel.contains(p) {
                             if let Some(idx) = self
                                 .annotations
@@ -2340,24 +2733,52 @@ impl ShotApp {
                                 .find(|(_, ann)| ann.hit_test(p, &painter))
                                 .map(|(i, _)| i)
                             {
-                                self.selected_ann = Some(idx);
-                                if matches!(
-                                    self.annotations[idx].shape,
-                                    Shape::Text { .. } | Shape::Bubble { .. } | Shape::Watermark { .. }
-                                ) {
-                                    self.quick_focus = true;
+                                let mod_shift = ui.input(|i| i.modifiers.shift);
+                                if mod_shift {
+                                    self.toggle_ann_selection(idx);
+                                    self.press_candidate = None;
+                                    self.snap_guides.clear();
+                                    self.sel_drag = None;
+                                    self.ann_drag = None;
+                                    return;
+                                }
+                                if !self.is_ann_selected(idx) {
+                                    self.set_single_selection(idx);
+                                    if matches!(
+                                        self.annotations[idx].shape,
+                                        Shape::Text { .. } | Shape::Bubble { .. } | Shape::Watermark { .. }
+                                    ) {
+                                        self.quick_focus = true;
+                                    }
                                 }
                                 self.press_candidate = None;
                                 self.snap_guides.clear();
                                 self.sel_drag = None;
                                 self.push_undo();
-                                self.ann_drag = Some((idx, p));
+                                let ids = self.selected_indices();
+                                let origs: Vec<(usize, Annotation)> = ids
+                                    .iter()
+                                    .filter_map(|i| {
+                                        self.annotations.get(*i).cloned().map(|a| (*i, a))
+                                    })
+                                    .collect();
+                                self.group_drag = Some((origs, p));
+                                self.ann_drag = None;
                                 return;
                             }
                         }
                         self.selected_ann = None;
+                        self.multi_sel.clear();
                         let mod_shift = ui.input(|i| i.modifiers.shift);
                         let mod_alt = ui.input(|i| i.modifiers.alt);
+                        let mod_ctrl = ui.input(|i| i.modifiers.ctrl);
+                        if mod_ctrl && !mod_shift && !mod_alt {
+                            // Ctrl+拖动：框选多个标注元素
+                            self.ann_marquee = Some((p, p));
+                            self.sel_drag = None;
+                            self.group_drag = None;
+                            return;
+                        }
                         if mod_shift || mod_alt {
                             // Shift+拖动：加选区域；Alt+拖动：减选区域
                             self.record_window = None;
@@ -2479,6 +2900,44 @@ impl ShotApp {
 
         if down {
             if let Some(p) = pos {
+                if let Some((start, _)) = self.ann_marquee {
+                    self.ann_marquee = Some((start, p));
+                    return;
+                }
+                if let Some((origs, start)) = self.group_drag.clone() {
+                    let total = p - start;
+                    let painter = ui.painter().clone();
+                    let mut union = Rect::NOTHING;
+                    for (_, ann) in &origs {
+                        let mut a = ann.clone();
+                        a.translate(total);
+                        union = union.union(a.bounds(&painter));
+                    }
+                    let mut d = total;
+                    if let Some(sel) = self.selection {
+                        if union.left() + d.x < sel.left() {
+                            d.x = sel.left() - union.left();
+                        }
+                        if union.right() + d.x > sel.right() {
+                            d.x = sel.right() - union.right();
+                        }
+                        if union.top() + d.y < sel.top() {
+                            d.y = sel.top() - union.top();
+                        }
+                        if union.bottom() + d.y > sel.bottom() {
+                            d.y = sel.bottom() - union.bottom();
+                        }
+                    }
+                    for (idx, ann) in &origs {
+                        if *idx < self.annotations.len() {
+                            let mut a = ann.clone();
+                            a.translate(d);
+                            self.annotations[*idx] = a;
+                        }
+                    }
+                    ui.ctx().request_repaint();
+                    return;
+                }
                 let rotate_state = self
                     .ann_rotate
                     .as_ref()
@@ -2710,7 +3169,28 @@ impl ShotApp {
             self.ann_resize = None;
             self.ann_node = None;
             self.ann_rotate = None;
+            self.group_drag = None;
             self.snap_guides.clear();
+            if let Some((start, end)) = self.ann_marquee.take() {
+                let mr = Rect::from_two_pos(start, end);
+                if mr.width() > 3.0 || mr.height() > 3.0 {
+                    let painter = ui.painter().clone();
+                    let hits: Vec<usize> = self
+                        .annotations
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, ann)| ann.bounds(&painter).intersects(mr))
+                        .map(|(i, _)| i)
+                        .collect();
+                    if hits.is_empty() {
+                        self.selected_ann = None;
+                        self.multi_sel.clear();
+                    } else {
+                        self.selected_ann = Some(hits[0]);
+                        self.multi_sel = hits[1..].to_vec();
+                    }
+                }
+            }
             let region_mode = self.sel_region_mode.take();
             if let Some(drag) = self.sel_drag.take() {
                 if let SelDrag::New { start } = drag {
@@ -3038,6 +3518,21 @@ impl ShotApp {
         let mut quick_text = quick_target.as_ref().map(|(_, t)| t.clone()).unwrap_or_default();
         let orig_quick = quick_text.clone();
         let mut quick_focus_req = self.quick_focus;
+        let sel_ids = self.selected_indices();
+        let has_sel = !sel_ids.is_empty();
+        let sel_count = sel_ids.len();
+        let mut opacity_val = self
+            .selected_ann
+            .and_then(|i| self.annotations.get(i))
+            .map(|a| a.opacity * 100.0)
+            .unwrap_or(self.opacity * 100.0);
+        let orig_opacity = opacity_val;
+        let mut do_layer: Option<u8> = None;
+        let mut do_align: Option<u8> = None;
+        let mut do_copy_sel = false;
+        let mut do_paste_sel = false;
+        let mut do_dup_sel = false;
+        let mut do_del_sel = false;
         let show_mosaic = match selected_ann.map(|a| &a.shape) {
             Some(Shape::Mosaic { .. }) => true,
             Some(_) => false,
@@ -3388,9 +3883,99 @@ impl ShotApp {
                                 }
                             });
                         }
+                        if has_sel {
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                ui.label(egui::RichText::new("透明度").small().color(pal.muted));
+                                tilt_slider(
+                                    ui,
+                                    "zephin_ann_opacity",
+                                    &mut opacity_val,
+                                    10.0..=100.0,
+                                    5.0,
+                                    110.0,
+                                    "%",
+                                );
+                                ui.add_space(4.0);
+                                ui.label(egui::RichText::new("层级").small().color(pal.muted));
+                                for (label, val) in [("上移", 0u8), ("下移", 1), ("置顶", 2), ("置底", 3)] {
+                                    if ui.add(SoftButton::new(label).small().min_size(egui::vec2(42.0, 24.0))).clicked() {
+                                        do_layer = Some(val);
+                                    }
+                                }
+                                ui.add_space(4.0);
+                                if ui.add(SoftButton::new("复制").small().min_size(egui::vec2(42.0, 24.0))).clicked() {
+                                    do_copy_sel = true;
+                                }
+                                if ui.add(SoftButton::new("粘贴").small().min_size(egui::vec2(42.0, 24.0))).clicked() {
+                                    do_paste_sel = true;
+                                }
+                                if ui.add(SoftButton::new("副本").small().min_size(egui::vec2(42.0, 24.0))).clicked() {
+                                    do_dup_sel = true;
+                                }
+                                if ui.add(SoftButton::new("删除").small().min_size(egui::vec2(42.0, 24.0))).clicked() {
+                                    do_del_sel = true;
+                                }
+                                if sel_count >= 2 {
+                                    ui.add_space(4.0);
+                                    ui.label(egui::RichText::new("对齐").small().color(pal.muted));
+                                    for (label, val) in [
+                                        ("左", 0u8),
+                                        ("水平中", 1),
+                                        ("右", 2),
+                                        ("上", 3),
+                                        ("垂直中", 4),
+                                        ("下", 5),
+                                        ("横等距", 6),
+                                        ("纵等距", 7),
+                                    ] {
+                                        if ui.add(SoftButton::new(label).small().min_size(egui::vec2(46.0, 24.0))).clicked() {
+                                            do_align = Some(val);
+                                        }
+                                    }
+                                }
+                            });
+                        }
                     });
             });
         self.toolbar_rect = area.response.rect;
+        if has_sel && (opacity_val - orig_opacity).abs() > 0.01 {
+            let op = (opacity_val / 100.0).clamp(0.05, 1.0);
+            if !self.opacity_edit_active {
+                self.push_undo();
+                self.opacity_edit_active = true;
+            }
+            for idx in &sel_ids {
+                if *idx < self.annotations.len() {
+                    self.annotations[*idx].opacity = op;
+                }
+            }
+            self.opacity = op;
+        }
+        if !ctx.input(|i| i.pointer.primary_down()) {
+            self.opacity_edit_active = false;
+        }
+        if let Some(action) = do_layer {
+            self.layer_selected(action);
+        }
+        if let Some(mode) = do_align {
+            self.align_selected(mode);
+        }
+        if do_copy_sel {
+            self.copy_selected();
+        }
+        if do_paste_sel {
+            self.paste_clipboard(14.0);
+        }
+        if do_dup_sel && !self.selected_indices().is_empty() {
+            self.copy_selected();
+            self.paste_clipboard(14.0);
+        }
+        if do_del_sel {
+            self.delete_selected();
+        }
         if self.selected_ann.is_some() && self.quick_edit_active != quick_idx {
             self.quick_edit_active = None;
         }
@@ -3441,10 +4026,13 @@ impl ShotApp {
         }
         if show_font_slider && (font_size - orig_font_size).abs() > 0.01 {
             font_size = font_size.clamp(12.0, 72.0);
-            if let Some(idx) = self.selected_ann {
-                if self.annotations.get(idx).is_some() {
-                    self.push_undo();
-                    self.annotations[idx].font_size = font_size;
+            let ids = self.selected_indices();
+            if !ids.is_empty() {
+                self.push_undo();
+                for idx in ids {
+                    if idx < self.annotations.len() {
+                        self.annotations[idx].font_size = font_size;
+                    }
                 }
             } else {
                 self.font_size = font_size;
@@ -3452,9 +4040,10 @@ impl ShotApp {
         }
         let width = width.clamp(1.0, 20.0);
         if !show_font_slider && (width - orig_width).abs() > 0.01 {
-            if let Some(idx) = self.selected_ann {
-                if self.annotations.get(idx).is_some() {
-                    self.push_undo();
+            let ids = self.selected_indices();
+            if !ids.is_empty() {
+                self.push_undo();
+                for idx in ids {
                     if let Some(ann) = self.annotations.get_mut(idx) {
                         ann.width = width;
                     }
@@ -3545,10 +4134,13 @@ impl ShotApp {
             self.set_tool(tool);
         }
         if let Some(color) = clicked_color {
-            if let Some(idx) = self.selected_ann {
-                if self.annotations.get(idx).is_some() {
-                    self.push_undo();
-                    self.annotations[idx].color = color;
+            let ids = self.selected_indices();
+            if !ids.is_empty() {
+                self.push_undo();
+                for idx in ids {
+                    if idx < self.annotations.len() {
+                        self.annotations[idx].color = color;
+                    }
                 }
             } else {
                 self.color = color;
@@ -3840,6 +4432,9 @@ impl ShotApp {
 impl eframe::App for ShotApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if self.measure_ctx.is_none() {
+            self.measure_ctx = Some(ctx.clone());
+        }
         let hwnd = self.hwnd_cache_or_frame(frame);
         self.hwnd_cache = hwnd;
         let screen = ui.max_rect().intersect(Rect::from_min_size(Pos2::ZERO, ui.max_rect().size()));
@@ -3966,6 +4561,7 @@ impl eframe::App for ShotApp {
             }
             // 选中的标注元素：蓝色虚线框 + 8 个编辑手柄（仅交互时显示，冻结导出帧时不画）
             if !self.frozen {
+                if self.multi_sel.is_empty() {
                 if let Some(idx) = self.selected_ann {
                     if let Some(ann) = self.annotations.get(idx) {
                         let lb = ann.local_bounds(&painter);
@@ -4034,6 +4630,23 @@ impl eframe::App for ShotApp {
                             if active { Color32::WHITE } else { PREVIEW_DASH_COLOR },
                         );
                     }
+                }
+                } else {
+                    let ids = self.selected_indices();
+                    let mut union = Rect::NOTHING;
+                    for i in &ids {
+                        union = union.union(self.annotations[*i].bounds(&painter));
+                    }
+                    let b = union.expand(4.0).intersect(sel);
+                    if b.width() > 1.0 && b.height() > 1.0 {
+                        dashed_rect_stroke(&painter, b, PREVIEW_DASH_COLOR, 2.0, 7.0, 5.0);
+                        draw_chip(&painter, screen, b.left_top(), &format!("已选 {} 个元素", ids.len()), pal);
+                    }
+                }
+                // Ctrl 框选矩形提示
+                if let Some((start, end)) = self.ann_marquee {
+                    let r = Rect::from_two_pos(start, end);
+                    dashed_rect_stroke(&painter, r, PREVIEW_DASH_COLOR, 1.8, 7.0, 5.0);
                 }
             }
             if let Some(d) = &self.drawing {
