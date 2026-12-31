@@ -29,6 +29,47 @@ pub enum Tool {
     EraserRect,
 }
 
+/// 工具栏工具分组：单工具组直接显示按钮，多工具组收纳为下拉菜单。
+/// `default` 为该组的代表工具（未选中组内工具时按钮上显示它的名称）。
+#[derive(Debug, Clone, Copy)]
+pub struct ToolGroup {
+    pub default: Tool,
+    pub tools: &'static [Tool],
+}
+
+/// 工具栏从左到右的分组顺序（合并了文字/气泡、马赛克/模糊/马赛克笔、符号/括号、橡皮/框擦）。
+pub const TOOL_GROUPS: &[ToolGroup] = &[
+    ToolGroup { default: Tool::Move, tools: &[Tool::Move] },
+    ToolGroup { default: Tool::Rect, tools: &[Tool::Rect] },
+    ToolGroup { default: Tool::Ellipse, tools: &[Tool::Ellipse] },
+    ToolGroup { default: Tool::Arrow, tools: &[Tool::Arrow] },
+    ToolGroup { default: Tool::Line, tools: &[Tool::Line] },
+    ToolGroup { default: Tool::Pen, tools: &[Tool::Pen] },
+    ToolGroup { default: Tool::Highlight, tools: &[Tool::Highlight] },
+    ToolGroup {
+        default: Tool::Mosaic,
+        tools: &[Tool::Mosaic, Tool::Blur, Tool::MosaicPen],
+    },
+    ToolGroup {
+        default: Tool::Text,
+        tools: &[Tool::Text, Tool::Bubble],
+    },
+    ToolGroup { default: Tool::Number, tools: &[Tool::Number] },
+    ToolGroup {
+        default: Tool::Symbol,
+        tools: &[Tool::Symbol, Tool::Bracket],
+    },
+    ToolGroup { default: Tool::Spotlight, tools: &[Tool::Spotlight] },
+    ToolGroup { default: Tool::Measure, tools: &[Tool::Measure] },
+    ToolGroup { default: Tool::Watermark, tools: &[Tool::Watermark] },
+    ToolGroup { default: Tool::HighlightPen, tools: &[Tool::HighlightPen] },
+    ToolGroup { default: Tool::Laser, tools: &[Tool::Laser] },
+    ToolGroup {
+        default: Tool::Eraser,
+        tools: &[Tool::Eraser, Tool::EraserRect],
+    },
+];
+
 impl Tool {
     pub const ALL: [Tool; 22] = [
         Tool::Move,

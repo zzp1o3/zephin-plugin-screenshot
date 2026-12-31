@@ -11,13 +11,91 @@ use eframe::egui::{
 };
 use image::RgbaImage;
 
-/// 图片四周为背景光晕预留的逻辑像素。
-const GLOW_PAD: f32 = 18.0;
+/// 图片四周为投影预留的逻辑像素（需 ≥ blur + |offset| = 21）。
+const GLOW_PAD: f32 = 22.0;
 const MIN_ZOOM_PCT: f32 = 10.0;
 const MAX_ZOOM_PCT: f32 = 500.0;
 
+/// 贴图投影参数，与上游 AdFloatingSurface 默认值一致：blur 18、向下偏移 3、黑色 alpha 90。
+const SHADOW_BLUR: f32 = 18.0;
+const SHADOW_OFFSET_Y: f32 = 3.0;
+const SHADOW_ALPHA: f32 = 90.0;
+
+/// 按上游 createShadowTile 的层叠扩张算法生成九宫格阴影贴图：
+/// 从外到内逐层扩张矩形、每层只叠加 color.alpha/(blur+1) 的透明度，中心再补一层实心核心。
+/// 返回 (阴影像素图, 九宫格物理切片宽度)。
+fn build_shadow_tile(dpr: f32) -> (egui::ColorImage, i32) {
+    let blur_px = (SHADOW_BLUR * dpr).max(1.0);
+    let off_y_px = SHADOW_OFFSET_Y * dpr;
+    let steps = blur_px.round() as i32;
+    let slice_px = blur_px.round() as i32 + off_y_px.abs().round() as i32 + 2;
+    let side = (slice_px * 2 + 1) as usize;
+    let mut alpha = vec![0.0_f32; side * side];
+
+    // 在 alpha 缓冲区上按覆盖率叠加一个轴对齐矩形（radius = 0）
+    let mut add_rect = |fx0: f32, fy0: f32, fx1: f32, fy1: f32, a: f32, buf: &mut Vec<f32>| {
+        if fx1 <= 0.0 || fy1 <= 0.0 || fx0 >= side as f32 || fy0 >= side as f32 {
+            return;
+        }
+        let x0 = fx0.floor().max(0.0) as usize;
+        let x1 = (fx1.ceil().min(side as f32)) as usize;
+        let y0 = fy0.floor().max(0.0) as usize;
+        let y1 = (fy1.ceil().min(side as f32)) as usize;
+        for y in y0..y1 {
+            let cov_y = ((y as f32 + 1.0).min(fy1) - (y as f32).max(fy0)).clamp(0.0, 1.0);
+            if cov_y <= 0.0 {
+                continue;
+            }
+            for x in x0..x1 {
+                let cov_x = ((x as f32 + 1.0).min(fx1) - (x as f32).max(fx0)).clamp(0.0, 1.0);
+                if cov_x <= 0.0 {
+                    continue;
+                }
+                let layer = a * cov_x * cov_y;
+                let slot = &mut buf[y * side + x];
+                *slot = 1.0 - (1.0 - *slot) * (1.0 - layer);
+            }
+        }
+    };
+
+    let core = slice_px as f32;
+    let color_a = (SHADOW_ALPHA / 255.0).clamp(0.0, 1.0);
+    let steps_f = steps.max(1) as f32;
+    let layer_a = (SHADOW_ALPHA / (steps_f + 1.0)).round().max(1.0) / 255.0;
+    for step in (1..=steps).rev() {
+        let expansion = blur_px * step as f32 / steps_f;
+        add_rect(
+            core - expansion,
+            core - expansion + off_y_px,
+            core + 1.0 + expansion,
+            core + 1.0 + expansion + off_y_px,
+            layer_a,
+            &mut alpha,
+        );
+    }
+    add_rect(
+        core,
+        core + off_y_px,
+        core + 1.0,
+        core + 1.0 + off_y_px,
+        color_a,
+        &mut alpha,
+    );
+
+    let mut rgba = vec![0u8; side * side * 4];
+    for (i, a) in alpha.iter().enumerate() {
+        rgba[i * 4 + 3] = (a.clamp(0.0, 1.0) * 255.0).round() as u8;
+    }
+    let img = egui::ColorImage::from_rgba_unmultiplied([side, side], &rgba);
+    (img, slice_px)
+}
+
 struct PinApp {
     tex: egui::TextureHandle,
+    /// 九宫格投影贴图
+    shadow_tex: egui::TextureHandle,
+    shadow_dpr: f32,
+    shadow_slice_px: i32,
     /// 原始图像（用于复制/保存）
     image: RgbaImage,
     save_dir: String,
@@ -55,8 +133,15 @@ impl PinApp {
             img.as_raw(),
         );
         let tex = ctx.load_texture("zephin_pin_image", color_image, egui::TextureOptions::LINEAR);
+        let dpr = ctx.pixels_per_point().max(1.0);
+        let (shadow_img, shadow_slice_px) = build_shadow_tile(dpr);
+        let shadow_tex =
+            ctx.load_texture("zephin_pin_shadow", shadow_img, egui::TextureOptions::LINEAR);
         Self {
             tex,
+            shadow_tex,
+            shadow_dpr: dpr,
+            shadow_slice_px,
             image: img,
             save_dir,
             feedback: None,
@@ -194,23 +279,48 @@ impl eframe::App for PinApp {
         let uv = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
         let image_rect = full.shrink(GLOW_PAD);
 
-        // 柔和投影：按二次衰减曲线叠加多层阴影（模拟上游高斯投影，而不是均匀叠矩形）
+        // 柔和投影：与上游 AdFloatingSurface 一致的层叠扩张算法 + 九宫格拉伸
         let op = self.opacity.clamp(0.2, 1.0);
-        let layers = 28i32;
-        let shadow_boost = if dark { 0.85_f32 } else { 1.0 };
-        for k in (0..layers).rev() {
-            let t = k as f32 / (layers - 1) as f32; // 0 内层 -> 1 外层
-            let spread = t * GLOW_PAD;
-            let falloff = (1.0 - t).powf(2.4);
-            let alpha = (falloff * 11.0 * shadow_boost * op).clamp(0.0, 255.0) as u8;
-            if alpha == 0 {
-                continue;
+        let dpr = ctx.pixels_per_point().max(1.0);
+        if (dpr - self.shadow_dpr).abs() > 0.02 {
+            let (img, slice_px) = build_shadow_tile(dpr);
+            self.shadow_dpr = dpr;
+            self.shadow_slice_px = slice_px;
+            self.shadow_tex.set(img, egui::TextureOptions::LINEAR);
+        }
+        {
+            let m_left = SHADOW_BLUR.ceil();
+            let m_right = SHADOW_BLUR.ceil();
+            let m_top = (SHADOW_BLUR - SHADOW_OFFSET_Y).ceil();
+            let m_bottom = (SHADOW_BLUR + SHADOW_OFFSET_Y).ceil();
+            let sx0 = image_rect.left() - m_left;
+            let sx1 = image_rect.right() + m_right;
+            let sy0 = image_rect.top() - m_top;
+            let sy1 = image_rect.bottom() + m_bottom;
+            let slice_l = self.shadow_slice_px as f32 / dpr;
+            let side_l = (self.shadow_slice_px * 2 + 1) as f32 / dpr;
+            let xs = [sx0, sx0 + m_left, sx1 - m_right, sx1];
+            let ys = [sy0, sy0 + m_top, sy1 - m_bottom, sy1];
+            let src = [0.0, slice_l, side_l - slice_l, side_l];
+            let mut mesh = egui::Mesh::with_texture(self.shadow_tex.id());
+            let tint = Color32::from_rgba_unmultiplied(255, 255, 255, (op * 255.0).round() as u8);
+            for iy in 0..3 {
+                for ix in 0..3 {
+                    let dst = Rect::from_min_max(
+                        Pos2::new(xs[ix], ys[iy]),
+                        Pos2::new(xs[ix + 1], ys[iy + 1]),
+                    );
+                    if dst.width() <= 0.0 || dst.height() <= 0.0 {
+                        continue;
+                    }
+                    let uv = Rect::from_min_max(
+                        Pos2::new(src[ix] / side_l, src[iy] / side_l),
+                        Pos2::new(src[ix + 1] / side_l, src[iy + 1] / side_l),
+                    );
+                    mesh.add_rect_with_uv(dst, uv, tint);
+                }
             }
-            let color = Color32::from_rgba_unmultiplied(0, 0, 0, alpha);
-            let rect = image_rect
-                .expand(spread)
-                .translate(egui::vec2(0.0, 1.5 + t * 2.5));
-            painter.rect_filled(rect, CornerRadius::same(2), color);
+            painter.add(egui::Shape::mesh(mesh));
         }
         // 图片本体（带整体透明度）
         let img_tint = Color32::from_rgba_unmultiplied(255, 255, 255, (op * 255.0) as u8);

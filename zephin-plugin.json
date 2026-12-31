@@ -3,7 +3,7 @@
   "id": "com.zephin.screenshot",
   "name": "截图",
   "description": "截图 / 录屏 / 滚动长截图：自动框选、聚焦窗口、标注、复制保存固定、MP4/GIF 录屏、自动滚动拼接。",
-  "version": "1.9.0",
+  "version": "1.10.0",
   "min_host_version": "0.1.0",
   "author": {
     "name": "Zephin",
@@ -58,19 +58,35 @@
         "id": "main",
         "title": "截图",
         "icon": "screenshot",
+        "tabs": [
+          {
+            "id": "shot",
+            "title": "截图"
+          },
+          {
+            "id": "record",
+            "title": "录屏"
+          },
+          {
+            "id": "history",
+            "title": "历史记录"
+          }
+        ],
         "settings": [
           {
             "type": "text",
             "key": "save_dir",
             "label": "保存目录",
             "default": "",
-            "placeholder": "留空 = 图片\\Screenshots"
+            "placeholder": "留空 = 图片\\Screenshots",
+            "tab": "shot"
           },
           {
             "type": "switch",
             "key": "auto_save",
             "label": "复制时自动保存",
-            "default": false
+            "default": false,
+            "tab": "shot"
           },
           {
             "type": "slider",
@@ -80,7 +96,8 @@
             "max": 10,
             "step": 1,
             "default": 0,
-            "suffix": "s"
+            "suffix": "s",
+            "tab": "shot"
           },
           {
             "type": "select",
@@ -100,7 +117,8 @@
                 "关闭"
               ]
             ],
-            "default": "window_sub_element"
+            "default": "window_sub_element",
+            "tab": "shot"
           },
           {
             "type": "slider",
@@ -110,7 +128,8 @@
             "max": 1000,
             "step": 20,
             "default": 380,
-            "suffix": "ms"
+            "suffix": "ms",
+            "tab": "shot"
           },
           {
             "type": "select",
@@ -126,15 +145,9 @@
                 "PP-OCRv6 Tiny（约 6 MB）"
               ]
             ],
-            "default": "small"
-          }
-        ]
-      },
-      {
-        "id": "record",
-        "title": "录屏",
-        "icon": "screenshot",
-        "settings": [
+            "default": "small",
+            "tab": "shot"
+          },
           {
             "type": "select",
             "key": "rec_format",
@@ -149,7 +162,8 @@
                 "GIF"
               ]
             ],
-            "default": "mp4"
+            "default": "mp4",
+            "tab": "record"
           },
           {
             "type": "slider",
@@ -160,7 +174,8 @@
             "max": 60,
             "step": 5,
             "default": 30,
-            "suffix": "fps"
+            "suffix": "fps",
+            "tab": "record"
           },
           {
             "type": "slider",
@@ -170,13 +185,15 @@
             "max": 5,
             "step": 1,
             "default": 3,
-            "suffix": "s"
+            "suffix": "s",
+            "tab": "record"
           },
           {
             "type": "switch",
             "key": "rec_mouse",
             "label": "录制鼠标指针",
-            "default": true
+            "default": true,
+            "tab": "record"
           },
           {
             "type": "select",
@@ -200,21 +217,16 @@
                 "系统声音 + 麦克风"
               ]
             ],
-            "default": "none"
-          }
-        ]
-      },
-      {
-        "id": "history",
-        "title": "历史记录",
-        "icon": "screenshot",
-        "settings": [
+            "default": "none",
+            "tab": "record"
+          },
           {
             "type": "list",
             "key": "shot_history",
             "label": "截图历史",
             "command": "history_shots",
             "empty_text": "暂无截图历史",
+            "tab": "history",
             "item_actions": [
               {
                 "id": "copy",
@@ -240,6 +252,7 @@
             "label": "录屏历史",
             "command": "history_recs",
             "empty_text": "暂无录屏历史",
+            "tab": "history",
             "item_actions": [
               {
                 "id": "open",

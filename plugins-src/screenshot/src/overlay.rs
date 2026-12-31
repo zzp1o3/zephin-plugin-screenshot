@@ -25,7 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use zephin_ui::theme::{palette, shadow_card};
 use zephin_ui::widgets::{SoftButton, tilt_slider};
 
-use crate::annot::{Annotation, Shape, Tool};
+use crate::annot::{Annotation, Shape, Tool, TOOL_GROUPS};
 use crate::scroll::ScrollAxis;
 use crate::smart::SmartSelector;
 use crate::{ShotConfig, default_save_dir, expand_env};
@@ -611,8 +611,6 @@ struct ShotApp {
     font_mono: bool,
     /// 每个工具上次使用的默认样式
     tool_styles: Vec<(Tool, StyleSnapshot)>,
-    /// 样式预设（名称, 样式）
-    style_presets: Vec<(String, StyleSnapshot)>,
     /// 文字样式默认值
     font_bold: bool,
     font_italic: bool,
@@ -670,6 +668,10 @@ struct ShotApp {
     edit_rect: Rect,
     next_number: u32,
     toolbar_rect: Rect,
+    /// 当前展开的工具组下拉菜单（TOOL_GROUPS 下标）
+    tool_menu_open: Option<usize>,
+    /// 上一帧工具组下拉菜单的区域（用于屏蔽穿透到画布）
+    tool_menu_rect: Rect,
     /// 上一帧工具栏实际高度（用于把工具栏紧贴选区上下边摆放）
     toolbar_height: f32,
     toast: Option<Toast>,
@@ -758,7 +760,6 @@ impl ShotApp {
             symbol_kind: 0,
             font_mono: false,
             tool_styles: Vec::new(),
-            style_presets: Vec::new(),
             font_bold: false,
             font_italic: false,
             font_underline: false,
@@ -797,6 +798,8 @@ impl ShotApp {
             edit_rect: Rect::NOTHING,
             next_number: 1,
             toolbar_rect: Rect::NOTHING,
+            tool_menu_open: None,
+            tool_menu_rect: Rect::NOTHING,
             toolbar_height: TOOLBAR_H_EST,
             toast: None,
             pending_export: None,
@@ -810,44 +813,7 @@ impl ShotApp {
             focus_until: None,
             measure_ctx: None,
         };
-        app.load_style_presets();
         app
-    }
-
-    fn style_presets_path(&self) -> Option<std::path::PathBuf> {
-        let dir = self.cfg.data_dir.trim();
-        if dir.is_empty() {
-            return None;
-        }
-        Some(std::path::PathBuf::from(dir).join("style_presets.json"))
-    }
-
-    fn load_style_presets(&mut self) {
-        let Some(path) = self.style_presets_path() else { return; };
-        let Ok(text) = std::fs::read_to_string(path) else { return; };
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return; };
-        let Some(arr) = v.as_array() else { return; };
-        self.style_presets = arr
-            .iter()
-            .filter_map(|item| {
-                let name = item.get("name").and_then(|n| n.as_str()).unwrap_or("样式").to_string();
-                let snap = item.get("style")?;
-                Some((name, StyleSnapshot::from_json(snap)))
-            })
-            .collect();
-    }
-
-    fn save_style_presets(&self) {
-        let Some(path) = self.style_presets_path() else { return; };
-        let arr: Vec<serde_json::Value> = self
-            .style_presets
-            .iter()
-            .map(|(name, snap)| serde_json::json!({ "name": name, "style": snap.to_json() }))
-            .collect();
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(path, serde_json::Value::Array(arr).to_string());
     }
 
     fn snapshot_style(&self) -> StyleSnapshot {
@@ -890,38 +856,6 @@ impl ShotApp {
         self.text_bg = s.text_bg;
         self.text_stroke = s.text_stroke;
         self.opacity = s.opacity;
-    }
-
-    fn apply_snapshot_to_selected(&mut self, s: &StyleSnapshot) {
-        let ids = self.selected_indices();
-        if ids.is_empty() {
-            self.apply_style_snapshot(s);
-            return;
-        }
-        self.push_undo();
-        for idx in ids {
-            if let Some(ann) = self.annotations.get_mut(idx) {
-                ann.color = s.color;
-                ann.width = s.width;
-                ann.font_size = s.font_size;
-                ann.dash = s.dash;
-                ann.filled = s.filled;
-                ann.arrow_kind = s.arrow_kind;
-                ann.radius = s.radius;
-                ann.mosaic_block = s.mosaic_block;
-                ann.bold = s.font_bold;
-                ann.italic = s.font_italic;
-                ann.underline = s.font_underline;
-                ann.strike = s.font_strike;
-                ann.align = s.font_align;
-                ann.font_mono = s.font_mono;
-                ann.text_bg = s.text_bg;
-                ann.text_stroke = s.text_stroke;
-                if !matches!(ann.shape, Shape::Mosaic { .. }) {
-                    ann.opacity = s.opacity;
-                }
-            }
-        }
     }
 
     fn push_undo(&mut self) {
@@ -2643,7 +2577,15 @@ impl ShotApp {
                 p.y.clamp(screen.top(), screen.bottom() - 1.0),
             )
         });
-        let over_toolbar = pos.map(|p| self.toolbar_rect.contains(p)).unwrap_or(false);
+        let over_toolbar = pos
+            .map(|p| self.toolbar_rect.contains(p) || self.tool_menu_rect.contains(p))
+            .unwrap_or(false);
+        // 工具组下拉菜单打开时：点在菜单/按钮之外只关闭菜单，不把该次点击传给画布
+        if self.tool_menu_open.is_some() && pressed && !over_toolbar {
+            self.tool_menu_open = None;
+            self.tool_menu_rect = Rect::NOTHING;
+            return;
+        }
 
         // 激光笔：按下拖动时记录轨迹点（自动淡出，不参与导出）
         if self.tool == Tool::Laser && down && !over_toolbar {
@@ -3845,8 +3787,8 @@ impl ShotApp {
             (bold_val, italic_val, underline_val, strike_val, align_val, bg_val, stroke_val);
         let mut mono_val = selected_ann.map(|a| a.font_mono).unwrap_or(self.font_mono);
         let orig_mono = mono_val;
-        let mut do_save_preset = false;
-        let mut clicked_preset: Option<usize> = None;
+        let mut menu_open = self.tool_menu_open;
+        let mut tool_menu_btns: Vec<(usize, Rect)> = Vec::new();
 
         let area = egui::Area::new(egui::Id::unique("zephin_shot_toolbar"))
             .order(egui::Order::Foreground)
@@ -3862,20 +3804,47 @@ impl ShotApp {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             ui.spacing_mut().item_spacing.y = 4.0;
-                            for tool in Tool::ALL {
-                                let btn = if active_tool == tool {
-                                    SoftButton::primary(tool.label())
+                            for (gi, group) in TOOL_GROUPS.iter().enumerate() {
+                                let is_multi = group.tools.len() > 1;
+                                let in_group = group.tools.contains(&active_tool);
+                                let shown = if in_group { active_tool } else { group.default };
+                                let label = if is_multi {
+                                    format!("{} ▾", shown.label())
                                 } else {
-                                    SoftButton::new(tool.label())
+                                    shown.label().to_string()
+                                };
+                                let active_btn = if is_multi {
+                                    in_group || menu_open == Some(gi)
+                                } else {
+                                    active_tool == group.default
+                                };
+                                let btn = if active_btn {
+                                    SoftButton::primary(label)
+                                } else {
+                                    SoftButton::new(label)
                                 };
                                 let resp = ui.add(
                                     btn.small().min_size(egui::vec2(46.0, 26.0)),
                                 );
-                                if resp
-                                    .on_hover_text(format!("{}（{}）", tool.label(), tool.hint()))
-                                    .clicked()
-                                {
-                                    clicked_tool = Some(tool);
+                                let hover_text = if is_multi {
+                                    let items: Vec<String> = group
+                                        .tools
+                                        .iter()
+                                        .map(|t| format!("{}（{}）", t.label(), t.hint()))
+                                        .collect();
+                                    format!("{}：{}\n点击展开选择", group.default.label(), items.join(" / "))
+                                } else {
+                                    format!("{}（{}）", group.default.label(), group.default.hint())
+                                };
+                                let resp = resp.on_hover_text(hover_text);
+                                if is_multi {
+                                    tool_menu_btns.push((gi, resp.rect));
+                                    if resp.clicked() {
+                                        menu_open = if menu_open == Some(gi) { None } else { Some(gi) };
+                                    }
+                                } else if resp.clicked() {
+                                    clicked_tool = Some(group.default);
+                                    menu_open = None;
                                 }
                             }
                         });
@@ -4160,31 +4129,6 @@ impl ShotApp {
                                 }
                             });
                         }
-                        if show_style_row || show_text_row || has_sel {
-                            ui.add_space(4.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 5.0;
-                                ui.spacing_mut().item_spacing.y = 4.0;
-                                ui.label(egui::RichText::new("样式预设").small().color(pal.muted));
-                                if ui
-                                    .add(SoftButton::new("存当前样式").small().min_size(egui::vec2(78.0, 24.0)))
-                                    .on_hover_text("把当前颜色/线宽/字体等样式保存为预设")
-                                    .clicked()
-                                {
-                                    do_save_preset = true;
-                                }
-                                let presets = self.style_presets.clone();
-                                for (i, (name, _)) in presets.iter().enumerate() {
-                                    if ui
-                                        .add(SoftButton::new(name).small().min_size(egui::vec2(58.0, 24.0)))
-                                        .on_hover_text("点击应用到选中元素（未选中则作为后续默认样式）")
-                                        .clicked()
-                                    {
-                                        clicked_preset = Some(i);
-                                    }
-                                }
-                            });
-                        }
                         if has_sel {
                             ui.add_space(4.0);
                             ui.horizontal_wrapped(|ui| {
@@ -4251,6 +4195,58 @@ impl ShotApp {
             });
         self.toolbar_rect = area.response.rect;
         self.toolbar_height = area.response.rect.height();
+        // 工具组下拉菜单：在工具栏按钮下方展开
+        if let Some(gi) = menu_open {
+            if let Some(&(_, btn_rect)) = tool_menu_btns.iter().find(|(g, _)| *g == gi) {
+                let group = &TOOL_GROUPS[gi];
+                let menu_area = egui::Area::new(egui::Id::unique("zephin_shot_tool_menu"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(Pos2::new(btn_rect.left(), btn_rect.bottom() + 4.0))
+                    .show(ctx, |ui| {
+                        egui::Frame::NONE
+                            .fill(pal.card)
+                            .corner_radius(10)
+                            .inner_margin(egui::Margin::same(6))
+                            .shadow(shadow_card(dark))
+                            .show(ui, |ui| {
+                                ui.set_min_width(128.0);
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 4.0;
+                                    for &t in group.tools {
+                                        let label = format!("{}  {}", t.label(), t.hint());
+                                        let b = if active_tool == t {
+                                            SoftButton::primary(label)
+                                        } else {
+                                            SoftButton::new(label)
+                                        };
+                                        let r = ui.add(b.small().min_size(egui::vec2(128.0, 28.0)));
+                                        if r.on_hover_text(format!("{}（{}）", t.label(), t.hint())).clicked() {
+                                            if active_tool != t {
+                                                clicked_tool = Some(t);
+                                            }
+                                            menu_open = None;
+                                        }
+                                    }
+                                });
+                            });
+                    });
+                let menu_rect = menu_area.response.rect;
+                self.tool_menu_rect = menu_rect;
+                let pointer_clicked = ctx.input(|i| i.pointer.any_click());
+                let pointer_pos = ctx.input(|i| i.pointer.interact_pos());
+                let inside_menu = pointer_pos
+                    .map(|p| menu_rect.contains(p) || btn_rect.contains(p))
+                    .unwrap_or(false);
+                if pointer_clicked && !inside_menu {
+                    menu_open = None;
+                }
+            } else {
+                menu_open = None;
+            }
+        } else {
+            self.tool_menu_rect = Rect::NOTHING;
+        }
+        self.tool_menu_open = menu_open;
         if has_sel && (opacity_val - orig_opacity).abs() > 0.01 {
             let op = (opacity_val / 100.0).clamp(0.05, 1.0);
             if !self.opacity_edit_active {
@@ -4453,22 +4449,6 @@ impl ShotApp {
                 }
             }
             self.font_mono = mono_val;
-        }
-        if do_save_preset {
-            let snap = self.snapshot_style();
-            let name = format!("样式{}", self.style_presets.len() + 1);
-            if self.style_presets.len() >= 8 {
-                self.style_presets.remove(0);
-            }
-            self.style_presets.push((name, snap));
-            self.save_style_presets();
-            self.show_toast("已保存样式预设", false);
-        }
-        if let Some(i) = clicked_preset {
-            if let Some((_, snap)) = self.style_presets.get(i).cloned() {
-                self.apply_snapshot_to_selected(&snap);
-                self.show_toast("已应用样式预设", false);
-            }
         }
         if let Some(tool) = clicked_tool {
             self.set_tool(tool);
