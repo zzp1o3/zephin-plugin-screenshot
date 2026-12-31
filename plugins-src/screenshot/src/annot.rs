@@ -148,8 +148,10 @@ pub struct Annotation {
     /// arrow_u 为沿方向比例（默认 0.5=中线），arrow_bend 为垂直偏移比例。
     pub arrow_u: f32,
     pub arrow_bend: f32,
-    /// 元素旋转角（弧度，正=顺时针），绕元素本地包围框中心旋转
+    /// 元素旋转角（弧度，正=顺时针），绕 `rot_center` 旋转
     pub rotation: f32,
+    /// 旋转中心（本地坐标，绝对位置）；旋转后固定不变，拖端点/曲线点时不会漂移
+    pub rot_center: Option<Pos2>,
     /// 文字样式：加粗 / 斜体 / 下划线 / 删除线
     pub bold: bool,
     pub italic: bool,
@@ -183,6 +185,7 @@ impl Annotation {
             arrow_u: 0.5,
             arrow_bend: 0.22,
             rotation: 0.0,
+            rot_center: None,
             bold: false,
             italic: false,
             underline: false,
@@ -816,13 +819,18 @@ impl Annotation {
         }
     }
 
+    /// 元素旋转中心：旋转时显式记录，未旋转时取本地包围框中心。
+    pub fn pivot(&self, painter: &egui::Painter) -> Pos2 {
+        self.rot_center.unwrap_or_else(|| self.local_bounds(painter).center())
+    }
+
     /// 旋转后的轴对齐包围框（用于拖动夹取、吸附与整体范围）。
     pub fn bounds(&self, painter: &egui::Painter) -> Rect {
         let lb = self.local_bounds(painter);
         if self.rotation.abs() < 1e-4 {
             return lb;
         }
-        let c = lb.center();
+        let c = self.pivot(painter);
         let mut r = Rect::NOTHING;
         for p in rect_corners(lb) {
             r = r.union(Rect::from_pos(rot_pt(p, c, self.rotation)));
@@ -865,6 +873,9 @@ impl Annotation {
                     *p += delta;
                 }
             }
+        }
+        if let Some(c) = &mut self.rot_center {
+            *c += delta;
         }
     }
 
@@ -929,6 +940,9 @@ impl Annotation {
             Shape::Watermark { pos, .. } => {
                 *pos = new.min;
             }
+        }
+        if let Some(c) = &mut self.rot_center {
+            *c = map(*c);
         }
     }
 
@@ -1000,7 +1014,7 @@ impl Annotation {
     /// 新增元素类型时必须在这里补充分支，橡皮擦预览与删除共用这一处判定。
     pub fn hit_test(&self, pos: Pos2, painter: &egui::Painter) -> bool {
         let tol = (self.width * 0.5 + 4.0).max(5.0);
-        let center = self.local_bounds(painter).center();
+        let center = self.pivot(painter);
         let pos = if self.rotation.abs() < 1e-4 {
             pos
         } else {
@@ -1086,7 +1100,7 @@ impl Annotation {
 
     pub fn paint(&self, painter: &egui::Painter, base: &RgbaImage, win_rect: Rect) {
         let stroke = Stroke::new(self.width.max(1.0), self.color);
-        let pivot = self.local_bounds(painter).center();
+        let pivot = self.pivot(painter);
         let rot = self.rotation;
         let fill_alpha = |a: u8| Color32::from_rgba_unmultiplied(self.color.r(), self.color.g(), self.color.b(), a);
         match &self.shape {

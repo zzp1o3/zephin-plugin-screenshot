@@ -365,7 +365,7 @@ fn node_handles(ann: &Annotation) -> Vec<(NodeKind, Pos2)> {
 /// 选中元素旋转手柄的位置：元素本地包围框上边中点再向上偏移，并随元素一起旋转。
 fn rotation_handle_pos(ann: &Annotation, painter: &egui::Painter) -> Pos2 {
     let lb = ann.local_bounds(painter);
-    let pivot = lb.center();
+    let pivot = ann.pivot(painter);
     let local = Pos2::new(pivot.x, lb.top() - 26.0);
     crate::annot::rot_pt(local, pivot, ann.rotation)
 }
@@ -920,6 +920,7 @@ impl ShotApp {
             arrow_u: 0.5,
             arrow_bend: 0.22,
             rotation: 0.0,
+            rot_center: None,
             bold: self.font_bold,
             italic: self.font_italic,
             underline: self.font_underline,
@@ -2181,7 +2182,7 @@ impl ShotApp {
                     let ann_handle_cursor = self.selected_ann.and_then(|idx| {
                         let ann = self.annotations.get(idx)?;
                         let lb = ann.local_bounds(&painter);
-                        let pivot = lb.center();
+                        let pivot = ann.pivot(&painter);
                         let rot = ann.rotation;
                         if self.ann_rotate.is_some()
                             || (rotation_handle_pos(ann, &painter) - p).length() <= 9.0
@@ -2277,8 +2278,7 @@ impl ShotApp {
                             let rot_hit = self.annotations.get(idx).and_then(|ann| {
                                 let rh = rotation_handle_pos(ann, &painter);
                                 if (rh - p).length() <= 9.0 {
-                                    let lb = ann.local_bounds(&painter);
-                                    let center = lb.center();
+                                    let center = ann.pivot(&painter);
                                     let start = (p.y - center.y).atan2(p.x - center.x);
                                     Some((center, start, ann.rotation, ann.clone()))
                                 } else {
@@ -2298,7 +2298,7 @@ impl ShotApp {
                                 if !is_node_edited(ann) {
                                     return None;
                                 }
-                                let pivot = ann.local_bounds(&painter).center();
+                                let pivot = ann.pivot(&painter);
                                 let lp = crate::annot::rot_pt(p, pivot, -ann.rotation);
                                 hit_node_handle(ann, lp, 8.0).map(|k| (k, ann.clone(), pivot))
                             });
@@ -2317,7 +2317,7 @@ impl ShotApp {
                             } else {
                                 self.annotations.get(idx).and_then(|ann| {
                                     let lb = ann.local_bounds(&painter);
-                                    let pivot = lb.center();
+                                    let pivot = ann.pivot(&painter);
                                     let lp = crate::annot::rot_pt(p, pivot, -ann.rotation);
                                     hit_ann_handle(lb, lp, 7.0).map(|h| (h, lb, ann.clone(), lp))
                                 })
@@ -2488,6 +2488,7 @@ impl ShotApp {
                         let ang = (p.y - center.y).atan2(p.x - center.x);
                         let mut updated = orig_ann;
                         updated.rotation = orig_rot + (ang - start_ang);
+                        updated.rot_center = Some(center);
                         self.annotations[idx] = updated;
                         ui.ctx().request_repaint();
                     } else {
@@ -2499,7 +2500,7 @@ impl ShotApp {
                 if let Some((idx, kind, orig_ann)) = node_state {
                     if idx < self.annotations.len() {
                         let painter = ui.painter().clone();
-                        let center = orig_ann.local_bounds(&painter).center();
+                        let center = orig_ann.pivot(&painter);
                         let lp = crate::annot::rot_pt(p, center, -orig_ann.rotation);
                         let target = if orig_ann.rotation.abs() < 1e-4 {
                             self.selection
@@ -2530,7 +2531,8 @@ impl ShotApp {
                         let (mut l, mut t, mut r, mut b) =
                             (orig.left(), orig.top(), orig.right(), orig.bottom());
                         // 指针换算到元素本地（未旋转）坐标系再计算缩放
-                        let lp = crate::annot::rot_pt(p, orig.center(), -orig_ann.rotation);
+                        let pivot = orig_ann.pivot(&ui.painter().clone());
+                        let lp = crate::annot::rot_pt(p, pivot, -orig_ann.rotation);
                         let dx = lp.x - start.x;
                         let dy = lp.y - start.y;
                         match handle {
@@ -3965,7 +3967,7 @@ impl eframe::App for ShotApp {
                 if let Some(idx) = self.selected_ann {
                     if let Some(ann) = self.annotations.get(idx) {
                         let lb = ann.local_bounds(&painter);
-                        let pivot = lb.center();
+                        let pivot = ann.pivot(&painter);
                         let rot = ann.rotation;
                         if is_node_edited(ann) {
                             for (kind, hp) in node_handles(ann) {
