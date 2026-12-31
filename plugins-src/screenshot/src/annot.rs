@@ -1,6 +1,6 @@
 //! 标注图形模型与 egui 绘制（预览与导出共用同一套渲染）。
 
-use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Stroke, StrokeKind};
+use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Stroke};
 use image::RgbaImage;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,44 +107,147 @@ pub struct Annotation {
     pub arrow_kind: u8,
 }
 
-/// 计算箭头路径点、是否有起止箭头、是否开放箭头头。
-fn arrow_geometry(kind: u8, a: Pos2, b: Pos2) -> (Vec<Pos2>, bool, bool, bool) {
-    let double = matches!(kind, 1 | 3 | 5 | 7);
-    let open = matches!(kind, 6 | 7);
-    let pts = if matches!(kind, 2 | 3) {
-        let delta = b - a;
-        let len = delta.length().max(1.0);
-        let perp = egui::vec2(-delta.y, delta.x) / len * (len * 0.22);
-        let ctrl = Pos2::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5) + perp;
-        let mut pts = Vec::with_capacity(21);
-        for i in 0..=20 {
-            let t = i as f32 / 20.0;
-            let mt = 1.0 - t;
-            pts.push(Pos2::new(
-                mt * mt * a.x + 2.0 * mt * t * ctrl.x + t * t * b.x,
-                mt * mt * a.y + 2.0 * mt * t * ctrl.y + t * t * b.y,
-            ));
-        }
-        pts
-    } else if matches!(kind, 4 | 5) {
-        vec![a, Pos2::new(b.x, a.y), b]
-    } else {
-        vec![a, b]
-    };
-    (pts, double, true, open)
+/// 箭头样式编码：path(0 直线/1 曲线/2 折线) + 4*head(0 实心三角/1 开放/2 空心/3 圆点) + 16*双向
+fn arrow_parts(kind: u8) -> (u8, u8, bool) {
+    (kind % 4, (kind / 4) % 4, kind >= 16)
 }
 
-/// 计算箭头尖端的三角形/开放线段点（每端 3 点或 2 线段）。
+fn arrow_head_len(width: f32) -> f32 {
+    (width * 4.2).max(16.0)
+}
+
+struct ArrowGeom {
+    path: Vec<Pos2>,
+    heads: Vec<(Pos2, Pos2)>,
+    head_style: u8,
+}
+
+fn trim_end(pts: &mut Vec<Pos2>, dist: f32) {
+    if dist <= 0.0 || pts.len() < 2 {
+        return;
+    }
+    let mut remain = dist;
+    while pts.len() >= 2 {
+        let n = pts.len();
+        let a = pts[n - 2];
+        let b = pts[n - 1];
+        let seg = (b - a).length();
+        if seg <= remain {
+            pts.pop();
+            remain -= seg;
+        } else {
+            let dir = (b - a) / seg.max(0.001);
+            pts[n - 1] = b - dir * remain;
+            break;
+        }
+    }
+}
+
+fn trim_start(pts: &mut Vec<Pos2>, dist: f32) {
+    if dist <= 0.0 || pts.len() < 2 {
+        return;
+    }
+    pts.reverse();
+    trim_end(pts, dist);
+    pts.reverse();
+}
+
+fn build_arrow(kind: u8, a: Pos2, b: Pos2, width: f32) -> ArrowGeom {
+    let (path_kind, head_style, double) = arrow_parts(kind);
+    let mut path = match path_kind {
+        1 => {
+            let delta = b - a;
+            let len = delta.length().max(1.0);
+            let perp = egui::vec2(-delta.y, delta.x) / len * (len * 0.22);
+            let ctrl = Pos2::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5) + perp;
+            let mut pts = Vec::with_capacity(21);
+            for i in 0..=20 {
+                let t = i as f32 / 20.0;
+                let mt = 1.0 - t;
+                pts.push(Pos2::new(
+                    mt * mt * a.x + 2.0 * mt * t * ctrl.x + t * t * b.x,
+                    mt * mt * a.y + 2.0 * mt * t * ctrl.y + t * t * b.y,
+                ));
+            }
+            pts
+        }
+        2 => vec![a, Pos2::new(b.x, a.y), b],
+        _ => vec![a, b],
+    };
+    let mut heads = Vec::new();
+    if path.len() >= 2 {
+        let n = path.len();
+        heads.push((path[n - 1], path[n - 2]));
+        if double {
+            heads.push((path[0], path[1]));
+        }
+    }
+    // 线杆在箭头根部收住，避免粗线从三角/空心/圆点头部里顶出来
+    let head_len = arrow_head_len(width);
+    let trim = match head_style {
+        0 => head_len * 0.95,
+        1 => width * 0.5,
+        2 => head_len * 0.95,
+        3 => (width * 1.8).max(6.0) * 0.6,
+        _ => 0.0,
+    };
+    let n = path.len();
+    if n >= 2 && heads.len() == 2 {
+        trim_start(&mut path, trim);
+        trim_end(&mut path, trim);
+    } else if n >= 2 {
+        trim_end(&mut path, trim);
+    }
+    ArrowGeom {
+        path,
+        heads,
+        head_style,
+    }
+}
+
+/// 计算箭头尖端三角形的底边中点和两翼点；尺寸随线宽同步缩放。
 fn arrow_head_points(tip: Pos2, prev: Pos2, width: f32) -> (Pos2, Pos2, Pos2) {
     let delta = tip - prev;
     let len = delta.length().max(0.001);
     let dir = delta / len;
-    let head = (width * 4.0).max(14.0).min(len.max(14.0));
+    let head = arrow_head_len(width).min(len.max(arrow_head_len(width) * 0.5));
     let perp = egui::vec2(-dir.y, dir.x);
     let base = tip - dir * head;
-    let left = base + perp * head * 0.5;
-    let right = base - perp * head * 0.5;
+    let left = base + perp * head * 0.58;
+    let right = base - perp * head * 0.58;
     (base, left, right)
+}
+
+fn paint_arrow_head(
+    painter: &egui::Painter,
+    tip: Pos2,
+    prev: Pos2,
+    width: f32,
+    style: u8,
+    color: Color32,
+) {
+    let stroke = Stroke::new(width.max(1.0), color);
+    let (_, left, right) = arrow_head_points(tip, prev, width);
+    match style {
+        1 => {
+            painter.line_segment([tip, left], stroke);
+            painter.line_segment([tip, right], stroke);
+        }
+        2 => {
+            let sw = (width * 0.75).max(1.5);
+            let s = Stroke::new(sw, color);
+            painter.line_segment([tip, left], s);
+            painter.line_segment([left, right], s);
+            painter.line_segment([right, tip], s);
+        }
+        3 => {
+            let r = (width * 1.8).max(6.0);
+            painter.circle_filled(tip, r, color);
+        }
+        _ => {
+            painter.add(egui::Shape::convex_polygon(vec![tip, left, right], color, Stroke::NONE));
+        }
+    }
 }
 
 fn dash_params(width: f32, dash: u8) -> (f32, f32) {
@@ -182,12 +285,12 @@ impl Annotation {
             | Shape::Highlight { a, b }
             | Shape::Mosaic { a, b } => Rect::from_two_pos(*a, *b).expand(pad),
             Shape::Arrow { a, b } => {
-                let (pts, _, _, _) = arrow_geometry(self.arrow_kind, *a, *b);
+                let geom = build_arrow(self.arrow_kind, *a, *b, self.width);
                 let mut r = Rect::NOTHING;
-                for p in pts {
+                for p in geom.path.iter().copied().chain(geom.heads.iter().map(|h| h.0)) {
                     r = r.union(Rect::from_pos(p));
                 }
-                r.expand(pad.max((self.width * 2.2).max(14.0)))
+                r.expand(pad.max(arrow_head_len(self.width) * 0.6))
             }
             Shape::Pen { points } => {
                 let mut min = Pos2::new(f32::INFINITY, f32::INFINITY);
@@ -314,28 +417,21 @@ impl Annotation {
                 near_polyline(pos, &pts, tol)
             }
             Shape::Arrow { a, b } => {
-                let (pts, double, _, _) = arrow_geometry(self.arrow_kind, *a, *b);
-                let tol_head = tol.max((self.width * 2.0).max(10.0));
-                if near_polyline(pos, &pts, tol) {
+                let geom = build_arrow(self.arrow_kind, *a, *b, self.width);
+                if near_polyline(pos, &geom.path, tol) {
                     return true;
                 }
-                let n = pts.len();
-                if n >= 2 {
-                    let (_, l, r) = arrow_head_points(pts[n - 1], pts[n - 2], self.width);
-                    if near_segment(pos, pts[n - 1], l, tol_head)
-                        || near_segment(pos, pts[n - 1], r, tol_head)
-                        || near_segment(pos, l, r, tol_head)
-                    {
-                        return true;
-                    }
-                    if double {
-                        let (_, l, r) = arrow_head_points(pts[0], pts[1], self.width);
-                        if near_segment(pos, pts[0], l, tol_head)
-                            || near_segment(pos, pts[0], r, tol_head)
-                            || near_segment(pos, l, r, tol_head)
-                        {
+                for (tip, prev) in &geom.heads {
+                    let (_, l, r) = arrow_head_points(*tip, *prev, self.width);
+                    if geom.head_style == 3 {
+                        if (pos - *tip).length() <= (self.width * 1.8).max(6.0) + 3.0 {
                             return true;
                         }
+                    } else if near_segment(pos, *tip, l, tol)
+                        || near_segment(pos, *tip, r, tol)
+                        || near_segment(pos, l, r, tol)
+                    {
+                        return true;
                     }
                 }
                 false
@@ -394,29 +490,13 @@ impl Annotation {
                 paint_path(painter, &pts, self.color, self.width, self.dash, true);
             }
             Shape::Arrow { a, b } => {
-                let (pts, double, _, open) = arrow_geometry(self.arrow_kind, *a, *b);
-                if pts.len() < 2 {
+                let geom = build_arrow(self.arrow_kind, *a, *b, self.width);
+                if geom.path.len() < 2 {
                     return;
                 }
-                paint_path(painter, &pts, self.color, self.width, self.dash, false);
-                let n = pts.len();
-                let draw_head = |tip: Pos2, prev: Pos2| {
-                    let (base, left, right) = arrow_head_points(tip, prev, self.width);
-                    if open {
-                        painter.line_segment([tip, left], stroke);
-                        painter.line_segment([tip, right], stroke);
-                    } else {
-                        painter.add(egui::Shape::convex_polygon(
-                            vec![tip, left, right],
-                            self.color,
-                            Stroke::NONE,
-                        ));
-                        let _ = base;
-                    }
-                };
-                draw_head(pts[n - 1], pts[n - 2]);
-                if double {
-                    draw_head(pts[0], pts[1]);
+                paint_path(painter, &geom.path, self.color, self.width, self.dash, false);
+                for (tip, prev) in &geom.heads {
+                    paint_arrow_head(painter, *tip, *prev, self.width, geom.head_style, self.color);
                 }
             }
             Shape::Line { a, b } => {
