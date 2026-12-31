@@ -31,7 +31,7 @@ use crate::smart::SmartSelector;
 use crate::{ShotConfig, default_save_dir, expand_env};
 
 const TOOLBAR_W: f32 = 860.0;
-const TOOLBAR_H_EST: f32 = 108.0;
+const TOOLBAR_H_EST: f32 = 146.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OverlayMode {
@@ -137,6 +137,23 @@ fn capture_monitor_at_point(x: i32, y: i32) -> Result<((i32, i32), f32, RgbaImag
     Ok((m.origin, m.scale.max(0.25), img))
 }
 
+/// 读取上次选区（物理像素绝对坐标 x, y, w, h）。
+fn read_last_selection(cfg: &ShotConfig) -> Option<(i32, i32, i32, i32)> {
+    let dir = cfg.data_dir.trim();
+    if dir.is_empty() {
+        return None;
+    }
+    let path = std::path::PathBuf::from(dir).join("last_selection.json");
+    let text = std::fs::read_to_string(path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    Some((
+        v.get("x")?.as_i64()? as i32,
+        v.get("y")?.as_i64()? as i32,
+        v.get("w")?.as_i64()? as i32,
+        v.get("h")?.as_i64()? as i32,
+    ))
+}
+
 pub fn run_overlay(mode: &str) -> i32 {
     let cfg: ShotConfig = std::env::var("ZEPHIN_SHOT_CFG")
         .ok()
@@ -150,9 +167,15 @@ pub fn run_overlay(mode: &str) -> i32 {
     } else {
         None
     };
-    let captured = match focus_target {
-        Some((x, y, w, h)) => capture_monitor_at_point(x + w / 2, y + h / 2),
-        None => capture_monitor_under_cursor(),
+    let last_point = if mode == "last" {
+        read_last_selection(&cfg).map(|(x, y, w, h)| (x + w / 2, y + h / 2))
+    } else {
+        None
+    };
+    let captured = match (focus_target, last_point) {
+        (Some((x, y, w, h)), _) => capture_monitor_at_point(x + w / 2, y + h / 2),
+        (_, Some((cx, cy))) => capture_monitor_at_point(cx, cy),
+        _ => capture_monitor_under_cursor(),
     };
     let (origin, scale, image) = match captured {
         Ok(v) => v,
@@ -200,6 +223,8 @@ pub fn run_overlay(mode: &str) -> i32 {
             );
             if let Some(rect) = focus_target {
                 app.apply_focus_rect(rect);
+            } else if mode == "last" {
+                app.apply_last_selection();
             }
             Ok(Box::new(app))
         }),
@@ -325,6 +350,10 @@ struct ShotApp {
     record_window: Option<(isize, String)>,
     scroll_axis: ScrollAxis,
     selection: Option<Rect>,
+    /// 选区宽高比锁定（宽/高）；None = 自由
+    aspect: Option<f32>,
+    /// 取色显示/复制格式：0=HEX 1=RGB 2=HSL
+    color_format: u8,
     sel_drag: Option<SelDrag>,
     sel_drag_current: Pos2,
     tool: Tool,
@@ -407,6 +436,8 @@ impl ShotApp {
             record_window: None,
             scroll_axis: ScrollAxis::Vertical,
             selection,
+            aspect: None,
+            color_format: 0,
             sel_drag: None,
             sel_drag_current: Pos2::ZERO,
             tool: Tool::Move,
@@ -462,6 +493,7 @@ impl ShotApp {
 
     fn apply_selection(&mut self, rect: Rect) {
         self.selection = Some(rect);
+        self.save_last_selection(rect);
         self.hover_window = None;
         self.smart_candidates.clear();
         self.smart_index = 0;
@@ -493,6 +525,112 @@ impl ShotApp {
         let sel = Rect::from_min_max(Pos2::new(lx0, ly0), Pos2::new(lx1, ly1)).intersect(screen);
         if sel.width() > 8.0 && sel.height() > 8.0 {
             self.apply_selection(sel);
+        }
+    }
+
+    fn last_selection_path(&self) -> Option<std::path::PathBuf> {
+        let dir = self.cfg.data_dir.trim();
+        if dir.is_empty() {
+            return None;
+        }
+        Some(std::path::PathBuf::from(dir).join("last_selection.json"))
+    }
+
+    /// 用当前选区更新“上次选区”（物理像素绝对坐标）。
+    fn save_last_selection(&self, sel: Rect) {
+        let Some(path) = self.last_selection_path() else {
+            return;
+        };
+        if sel.width() < 4.0 || sel.height() < 4.0 {
+            return;
+        }
+        let scale = self.scale.max(0.1);
+        let x = self.origin.0 + (sel.left() * scale).round() as i32;
+        let y = self.origin.1 + (sel.top() * scale).round() as i32;
+        let w = (sel.width() * scale).round().max(1.0) as i32;
+        let h = (sel.height() * scale).round().max(1.0) as i32;
+        let _ = std::fs::create_dir_all(path.parent().unwrap_or(std::path::Path::new(".")));
+        let _ = std::fs::write(
+            &path,
+            serde_json::json!({ "x": x, "y": y, "w": w, "h": h }).to_string(),
+        );
+    }
+
+    /// 把“上次选区”换算到当前显示器逻辑坐标并应用（与当前屏幕无交集则忽略）。
+    fn apply_last_selection(&mut self) {
+        let Some(path) = self.last_selection_path() else {
+            return;
+        };
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return;
+        };
+        let Some(x) = v.get("x").and_then(|n| n.as_i64()) else { return; };
+        let Some(y) = v.get("y").and_then(|n| n.as_i64()) else { return; };
+        let Some(w) = v.get("w").and_then(|n| n.as_i64()) else { return; };
+        let Some(h) = v.get("h").and_then(|n| n.as_i64()) else { return; };
+        let (iw, ih) = self.img.dimensions();
+        if iw <= 8 || ih <= 8 {
+            return;
+        }
+        let scale = self.scale.max(0.1);
+        let lw = iw as f32 / scale;
+        let lh = ih as f32 / scale;
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(lw, lh));
+        let lx0 = (x as f32 - self.origin.0 as f32) / scale;
+        let ly0 = (y as f32 - self.origin.1 as f32) / scale;
+        let lx1 = lx0 + w as f32 / scale;
+        let ly1 = ly0 + h as f32 / scale;
+        let sel = Rect::from_min_max(Pos2::new(lx0, ly0), Pos2::new(lx1, ly1)).intersect(screen);
+        if sel.width() > 8.0 && sel.height() > 8.0 {
+            self.apply_selection(sel);
+        }
+    }
+
+    /// 按当前取色格式读取某点的颜色文本（HEX/RGB/HSL）。
+    fn color_text_at(&self, screen: Rect, p: Pos2, format: u8) -> Option<String> {
+        let (iw, ih) = self.img.dimensions();
+        if iw == 0 || ih == 0 {
+            return None;
+        }
+        let fx = ((p.x - screen.left()) / screen.width().max(1.0)).clamp(0.0, 1.0);
+        let fy = ((p.y - screen.top()) / screen.height().max(1.0)).clamp(0.0, 1.0);
+        let px = ((fx * iw as f32) as u32).min(iw.saturating_sub(1));
+        let py = ((fy * ih as f32) as u32).min(ih.saturating_sub(1));
+        let pixel = self.img.get_pixel(px, py);
+        let (r, g, b) = (pixel[0], pixel[1], pixel[2]);
+        Some(match format {
+            1 => format!("{r},{g},{b}"),
+            2 => {
+                let (h, s, l) = rgb_to_hsl(r, g, b);
+                format!("hsl({h:.0},{s:.0}%,{l:.0}%)")
+            }
+            _ => format!("#{r:02X}{g:02X}{b:02X}"),
+        })
+    }
+
+    /// 用系统 API 读取光标位置并换算成覆盖层逻辑坐标（鼠标静止时 egui 可能还没收到 hover 事件）。
+    fn os_pointer(&self, screen: Rect) -> Option<Pos2> {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+        let mut pt = POINT::default();
+        unsafe {
+            GetCursorPos(&mut pt).ok()?;
+        }
+        let p = Pos2::new(
+            (pt.x - self.origin.0) as f32 / self.scale.max(0.1),
+            (pt.y - self.origin.1) as f32 / self.scale.max(0.1),
+        );
+        if p.x >= screen.left() - 1.0
+            && p.x <= screen.right() + 1.0
+            && p.y >= screen.top() - 1.0
+            && p.y <= screen.bottom() + 1.0
+        {
+            Some(p)
+        } else {
+            None
         }
     }
 
@@ -1171,6 +1309,33 @@ impl ShotApp {
             }
             return;
         }
+        if !ctrl && (pressed(egui::Key::C) || pressed(egui::Key::X)) {
+            if pressed(egui::Key::X) {
+                self.color_format = (self.color_format + 1) % 3;
+                let name = match self.color_format {
+                    1 => "RGB",
+                    2 => "HSL",
+                    _ => "HEX",
+                };
+                self.show_toast(format!("取色格式：{name}"), false);
+            } else {
+                let ptr = ctx
+                    .input(|i| i.pointer.hover_pos())
+                    .or_else(|| self.os_pointer(screen));
+                if let Some(p) = ptr {
+                    if let Some(text) = self.color_text_at(screen, p, self.color_format) {
+                        if let Ok(mut cb) = arboard::Clipboard::new() {
+                            if cb.set_text(text.clone()).is_ok() {
+                                self.show_toast(format!("已复制颜色 {text}"), false);
+                            } else {
+                                self.show_toast("复制颜色失败", true);
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
         if !ctrl {
             if pressed(egui::Key::P) {
                 if self.selection.is_some() {
@@ -1491,8 +1656,12 @@ impl ShotApp {
                     if let Some(y) = gy {
                         self.snap_guides.push((true, y));
                     }
-                    if matches!(self.sel_drag, Some(SelDrag::New { .. })) {
-                        self.sel_drag_current = sp;
+                    if let Some(SelDrag::New { start }) = self.sel_drag {
+                        self.sel_drag_current = if let Some(ratio) = self.aspect {
+                            constrain_aspect_point(start, sp, ratio)
+                        } else {
+                            sp
+                        };
                     }
                     if let Some(SelDrag::Resize { handle, orig }) = self.sel_drag {
                         let (mut left, mut top, mut right, mut bottom) =
@@ -1752,6 +1921,8 @@ impl ShotApp {
         let mut do_copy = false;
         let mut do_scroll = false;
         let mut do_record = false;
+        let mut clicked_aspect: Option<Option<f32>> = None;
+        let mut do_cycle_color_format = false;
         let colors = swatches();
         let mut width = self.width;
         let active_tool = self.tool;
@@ -1882,9 +2053,74 @@ impl ShotApp {
                                 }
                             });
                         });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            ui.label(
+                                egui::RichText::new("比例")
+                                    .small()
+                                    .color(pal.muted),
+                            );
+                            const PRESETS: &[(&str, Option<f32>)] = &[
+                                ("自由", None),
+                                ("1:1", Some(1.0)),
+                                ("4:3", Some(4.0 / 3.0)),
+                                ("3:2", Some(1.5)),
+                                ("16:10", Some(1.6)),
+                                ("16:9", Some(16.0 / 9.0)),
+                                ("9:16", Some(9.0 / 16.0)),
+                                ("3:4", Some(0.75)),
+                                ("2:3", Some(2.0 / 3.0)),
+                            ];
+                            for (label, val) in PRESETS {
+                                let active = match (self.aspect, val) {
+                                    (None, None) => true,
+                                    (Some(a), Some(b)) => (a - b).abs() < 0.002,
+                                    _ => false,
+                                };
+                                let btn = if active {
+                                    SoftButton::primary(*label)
+                                } else {
+                                    SoftButton::new(*label)
+                                };
+                                if ui
+                                    .add(btn.small().min_size(egui::vec2(44.0, 24.0)))
+                                    .clicked()
+                                {
+                                    clicked_aspect = Some(*val);
+                                }
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let fmt_name = match self.color_format {
+                                        1 => "RGB",
+                                        2 => "HSL",
+                                        _ => "HEX",
+                                    };
+                                    if ui
+                                        .add(
+                                            SoftButton::new(format!("取色:{fmt_name}"))
+                                                .small()
+                                                .min_size(egui::vec2(78.0, 24.0)),
+                                        )
+                                        .on_hover_text("C 复制光标处颜色，X 切换 HEX / RGB / HSL")
+                                        .clicked()
+                                    {
+                                        do_cycle_color_format = true;
+                                    }
+                                },
+                            );
+                        });
                     });
             });
         self.toolbar_rect = area.response.rect;
+        if let Some(next) = clicked_aspect {
+            self.aspect = next;
+        }
+        if do_cycle_color_format {
+            self.color_format = (self.color_format + 1) % 3;
+        }
         self.width = width.clamp(1.0, 20.0);
         if let Some(tool) = clicked_tool {
             self.set_tool(tool);
@@ -2492,11 +2728,10 @@ impl ShotApp {
         let fy = ((p.y - screen.top()) / screen.height().max(1.0)).clamp(0.0, 1.0);
         let px = ((fx * iw as f32) as u32).min(iw.saturating_sub(1));
         let py = ((fy * ih as f32) as u32).min(ih.saturating_sub(1));
-        let pixel = self.img.get_pixel(px, py);
-        let info = format!(
-            "{px},{py}  #{:02X}{:02X}{:02X}",
-            pixel[0], pixel[1], pixel[2]
-        );
+        let color_text = self
+            .color_text_at(screen, p, self.color_format)
+            .unwrap_or_default();
+        let info = format!("{px},{py}  {color_text}");
         let galley = painter.layout_no_wrap(info, FontId::proportional(11.0), Color32::WHITE);
         let pad = egui::vec2(5.0, 3.0);
         let bg = Rect::from_min_size(
@@ -2512,6 +2747,48 @@ impl ShotApp {
     }
 
 
+}
+
+/// 把指针位置约束到从 start 出发、宽高比为 ratio 的矩形；按较大的那个方向驱动。
+fn constrain_aspect_point(start: Pos2, p: Pos2, ratio: f32) -> Pos2 {
+    let dx = p.x - start.x;
+    let dy = p.y - start.y;
+    let ratio = ratio.max(0.01);
+    let (w, h) = (dx.abs(), dy.abs());
+    let (nw, nh) = if w / ratio >= h {
+        (w, w / ratio)
+    } else {
+        (h * ratio, h)
+    };
+    Pos2::new(
+        start.x + nw * if dx < 0.0 { -1.0 } else { 1.0 },
+        start.y + nh * if dy < 0.0 { -1.0 } else { 1.0 },
+    )
+}
+
+fn rgb_to_hsl(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
+    let (r, g, b) = (r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) / 2.0;
+    let d = max - min;
+    if d.abs() < 1e-6 {
+        return (0.0, 0.0, l * 100.0);
+    }
+    let s = if l > 0.5 {
+        d / (2.0 - max - min)
+    } else {
+        d / (max + min)
+    };
+    let mut h = if max == r {
+        (g - b) / d + if g < b { 6.0 } else { 0.0 }
+    } else if max == g {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    h *= 60.0;
+    (h, s * 100.0, l * 100.0)
 }
 
 fn handle_square(painter: &egui::Painter, p: Pos2, accent: Color32) {

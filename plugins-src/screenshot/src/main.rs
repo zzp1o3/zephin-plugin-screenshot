@@ -520,6 +520,7 @@ impl Runner {
             "record" => "录屏选区已启动，框选/点击窗口后点「录制」".into(),
             "scroll" => "滚动长截图已启动，选择区域后自动滚动拼接".into(),
             "focused" => "聚焦窗口截图已启动".into(),
+            "last" => "上次选区截图已启动".into(),
             _ => "截图已启动，拖动选择区域".into(),
         })
     }
@@ -543,6 +544,10 @@ impl Runner {
                 Err(err) => json!({ "ok": false, "message": err }),
             },
             "capture_focused_window" => match self.spawn_overlay("focused") {
+                Ok(message) => json!({ "ok": true, "message": message }),
+                Err(err) => json!({ "ok": false, "message": err }),
+            },
+            "capture_last_selection" => match self.spawn_overlay("last") {
                 Ok(message) => json!({ "ok": true, "message": message }),
                 Err(err) => json!({ "ok": false, "message": err }),
             },
