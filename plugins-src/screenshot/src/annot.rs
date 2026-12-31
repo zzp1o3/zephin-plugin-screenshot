@@ -164,6 +164,46 @@ impl Annotation {
         }
     }
 
+    /// 把元素按旧外接框到新外接框做缩放/变换（8 向手柄拖拽用）。
+    /// 所有几何坐标按比例映射；文字/序号同步缩放字号。
+    pub fn resize_to_bounds(&mut self, old: Rect, new: Rect) {
+        let ow = old.width().max(1.0);
+        let oh = old.height().max(1.0);
+        let map = |p: Pos2| -> Pos2 {
+            let nx = (p.x - old.min.x) / ow;
+            let ny = (p.y - old.min.y) / oh;
+            Pos2::new(new.min.x + nx * new.width(), new.min.y + ny * new.height())
+        };
+        let sx = new.width() / ow;
+        let sy = new.height() / oh;
+        match &mut self.shape {
+            Shape::Rect { a, b }
+            | Shape::Ellipse { a, b }
+            | Shape::Arrow { a, b }
+            | Shape::Line { a, b }
+            | Shape::Highlight { a, b }
+            | Shape::Mosaic { a, b } => {
+                *a = map(*a);
+                *b = map(*b);
+            }
+            Shape::Pen { points } => {
+                for p in points.iter_mut() {
+                    *p = map(*p);
+                }
+            }
+            Shape::Text { pos, .. } => {
+                *pos = map(*pos);
+                let scale = ((sx + sy) * 0.5).clamp(0.2, 8.0);
+                self.font_size = (self.font_size * scale).clamp(8.0, 240.0);
+            }
+            Shape::Number { pos, .. } => {
+                *pos = map(*pos);
+                let scale = ((sx + sy) * 0.5).clamp(0.2, 8.0);
+                self.font_size = (self.font_size * scale).clamp(8.0, 240.0);
+            }
+        }
+    }
+
     /// 统一的精确命中测试：以元素的实际可见几何为准。
     /// - 线性/描边元素（矩形、椭圆、箭头、直线、画笔）：只有指针靠近实际线条才命中，空心内部不命中；
     /// - 填充元素（高亮、马赛克）：命中其覆盖区域；

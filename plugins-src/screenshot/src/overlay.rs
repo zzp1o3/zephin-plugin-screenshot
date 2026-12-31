@@ -256,6 +256,35 @@ enum Handle {
     B,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AnnHandle {
+    TL,
+    T,
+    TR,
+    R,
+    BR,
+    B,
+    BL,
+    L,
+}
+
+/// 标注元素编辑手柄：4 个角 + 4 条边中点（8 个）。
+fn hit_ann_handle(rect: Rect, pos: Pos2, radius: f32) -> Option<AnnHandle> {
+    let pts = [
+        (AnnHandle::TL, rect.left_top()),
+        (AnnHandle::T, Pos2::new(rect.center().x, rect.top())),
+        (AnnHandle::TR, rect.right_top()),
+        (AnnHandle::R, Pos2::new(rect.right(), rect.center().y)),
+        (AnnHandle::BR, rect.right_bottom()),
+        (AnnHandle::B, Pos2::new(rect.center().x, rect.bottom())),
+        (AnnHandle::BL, rect.left_bottom()),
+        (AnnHandle::L, Pos2::new(rect.left(), rect.center().y)),
+    ];
+    pts.into_iter()
+        .find(|(_, p)| (*p - pos).length() <= radius + 2.0)
+        .map(|(h, _)| h)
+}
+
 fn hit_handle(rect: Rect, pos: Pos2, radius: f32) -> Option<Handle> {
     let corners = [
         (Handle::TL, rect.left_top()),
@@ -361,6 +390,8 @@ struct ShotApp {
     selected_ann: Option<usize>,
     /// 正在拖动标注： (元素索引, 上一次指针位置)
     ann_drag: Option<(usize, Pos2)>,
+    /// 正在通过 8 向手柄缩放标注： (元素索引, 手柄, 原始外接框, 起始指针)
+    ann_resize: Option<(usize, AnnHandle, Rect, Pos2)>,
     undo_stack: Vec<Vec<Annotation>>,
     redo_stack: Vec<Vec<Annotation>>,
     drawing: Option<Drawing>,
@@ -445,6 +476,7 @@ impl ShotApp {
             annotations: Vec::new(),
             selected_ann: None,
             ann_drag: None,
+            ann_resize: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             drawing: None,
@@ -473,6 +505,7 @@ impl ShotApp {
     fn undo(&mut self) {
         self.selected_ann = None;
         self.ann_drag = None;
+        self.ann_resize = None;
         if let Some(prev) = self.undo_stack.pop() {
             let cur = std::mem::replace(&mut self.annotations, prev);
             self.redo_stack.push(cur);
@@ -482,6 +515,7 @@ impl ShotApp {
     fn redo(&mut self) {
         self.selected_ann = None;
         self.ann_drag = None;
+        self.ann_resize = None;
         if let Some(next) = self.redo_stack.pop() {
             let cur = std::mem::replace(&mut self.annotations, next);
             self.undo_stack.push(cur);
@@ -509,6 +543,7 @@ impl ShotApp {
         self.annotations.clear();
         self.selected_ann = None;
         self.ann_drag = None;
+        self.ann_resize = None;
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.drawing = None;
@@ -1265,7 +1300,9 @@ impl ShotApp {
             return;
         }
         if pressed(egui::Key::Escape) {
-            if self.ann_drag.is_some() {
+            if self.ann_resize.is_some() {
+                self.ann_resize = None;
+            } else if self.ann_drag.is_some() {
                 self.ann_drag = None;
             } else if self.sel_drag.is_some() || self.drawing.is_some() {
                 self.sel_drag = None;
@@ -1519,8 +1556,21 @@ impl ShotApp {
             if let Some(p) = pos {
                 if let Some(sel) = self.selection {
                     if self.tool == Tool::Move {
-                        // 先命中已有标注（按实际线条/可见区域），命中则选中并准备拖动
                         let painter = ui.painter().clone();
+                        // 先检测已选元素的 8 向编辑手柄
+                        if let Some(idx) = self.selected_ann {
+                            if let Some(ann) = self.annotations.get(idx) {
+                                let b = ann.bounds(&painter);
+                                if let Some(h) = hit_ann_handle(b, p, 7.0) {
+                                    self.push_undo();
+                                    self.sel_drag = None;
+                                    self.ann_drag = None;
+                                    self.ann_resize = Some((idx, h, b, p));
+                                    return;
+                                }
+                            }
+                        }
+                        // 再命中已有标注（按实际线条/可见区域），命中则选中并准备拖动
                         if sel.contains(p) {
                             if let Some(idx) = self
                                 .annotations
@@ -1620,6 +1670,49 @@ impl ShotApp {
 
         if down {
             if let Some(p) = pos {
+                if let Some((idx, handle, orig, start)) = self.ann_resize {
+                    if idx < self.annotations.len() {
+                        let (mut l, mut t, mut r, mut b) =
+                            (orig.left(), orig.top(), orig.right(), orig.bottom());
+                        let dx = p.x - start.x;
+                        let dy = p.y - start.y;
+                        match handle {
+                            AnnHandle::TL => {
+                                l = (l + dx).min(r - 8.0);
+                                t = (t + dy).min(b - 8.0);
+                            }
+                            AnnHandle::T => t = (t + dy).min(b - 8.0),
+                            AnnHandle::TR => {
+                                r = (r + dx).max(l + 8.0);
+                                t = (t + dy).min(b - 8.0);
+                            }
+                            AnnHandle::R => r = (r + dx).max(l + 8.0),
+                            AnnHandle::BR => {
+                                r = (r + dx).max(l + 8.0);
+                                b = (b + dy).max(t + 8.0);
+                            }
+                            AnnHandle::B => b = (b + dy).max(t + 8.0),
+                            AnnHandle::BL => {
+                                l = (l + dx).min(r - 8.0);
+                                b = (b + dy).max(t + 8.0);
+                            }
+                            AnnHandle::L => l = (l + dx).min(r - 8.0),
+                        }
+                        if let Some(sel) = self.selection {
+                            l = l.max(sel.left());
+                            t = t.max(sel.top());
+                            r = r.min(sel.right());
+                            b = b.min(sel.bottom());
+                        }
+                        let new_bounds =
+                            Rect::from_min_max(Pos2::new(l, t), Pos2::new(r.max(l + 8.0), b.max(t + 8.0)));
+                        self.annotations[idx].resize_to_bounds(orig, new_bounds);
+                        ui.ctx().request_repaint();
+                    } else {
+                        self.ann_resize = None;
+                    }
+                    return;
+                }
                 if let Some((idx, last)) = self.ann_drag {
                     if idx < self.annotations.len() {
                         let delta = p - last;
@@ -1737,6 +1830,7 @@ impl ShotApp {
 
         if released {
             self.ann_drag = None;
+            self.ann_resize = None;
             self.snap_guides.clear();
             if let Some(drag) = self.sel_drag.take() {
                 if let SelDrag::New { start } = drag {
@@ -1934,9 +2028,11 @@ impl ShotApp {
         let mut do_scroll = false;
         let mut do_record = false;
         let colors = swatches();
-        let mut width = self.width;
+        let selected_ann = self.selected_ann.and_then(|i| self.annotations.get(i));
+        let mut width = selected_ann.map(|a| a.width).unwrap_or(self.width);
+        let orig_width = width;
         let active_tool = self.tool;
-        let active_color = self.color;
+        let active_color = selected_ann.map(|a| a.color).unwrap_or(self.color);
 
         let area = egui::Area::new(egui::Id::unique("zephin_shot_toolbar"))
             .order(egui::Order::Foreground)
@@ -2066,12 +2162,31 @@ impl ShotApp {
                     });
             });
         self.toolbar_rect = area.response.rect;
-        self.width = width.clamp(1.0, 20.0);
+        let width = width.clamp(1.0, 20.0);
+        if (width - orig_width).abs() > 0.01 {
+            if let Some(idx) = self.selected_ann {
+                if self.annotations.get(idx).is_some() {
+                    self.push_undo();
+                    if let Some(ann) = self.annotations.get_mut(idx) {
+                        ann.width = width;
+                    }
+                }
+            } else {
+                self.width = width;
+            }
+        }
         if let Some(tool) = clicked_tool {
             self.set_tool(tool);
         }
         if let Some(color) = clicked_color {
-            self.color = color;
+            if let Some(idx) = self.selected_ann {
+                if self.annotations.get(idx).is_some() {
+                    self.push_undo();
+                    self.annotations[idx].color = color;
+                }
+            } else {
+                self.color = color;
+            }
         }
         if do_undo {
             self.undo();
@@ -2405,13 +2520,33 @@ impl eframe::App for ShotApp {
             for ann in &self.annotations {
                 ann.paint(&clip, &self.img, screen);
             }
-            // 选中的标注元素：蓝色虚线框（仅交互时显示，冻结导出帧时不画，避免被固定/复制进图片）
+            // 选中的标注元素：蓝色虚线框 + 8 个编辑手柄（仅交互时显示，冻结导出帧时不画）
             if !self.frozen {
                 if let Some(idx) = self.selected_ann {
                     if let Some(ann) = self.annotations.get(idx) {
-                        let b = ann.bounds(&painter).expand(5.0).intersect(sel);
+                        let b = ann.bounds(&painter).expand(4.0).intersect(sel);
                         if b.width() > 1.0 && b.height() > 1.0 {
                             dashed_rect_stroke(&painter, b, PREVIEW_DASH_COLOR, 2.0, 7.0, 5.0);
+                            let hs = [
+                                b.left_top(),
+                                Pos2::new(b.center().x, b.top()),
+                                b.right_top(),
+                                Pos2::new(b.right(), b.center().y),
+                                b.right_bottom(),
+                                Pos2::new(b.center().x, b.bottom()),
+                                b.left_bottom(),
+                                Pos2::new(b.left(), b.center().y),
+                            ];
+                            for hp in hs {
+                                let hr = Rect::from_center_size(hp, egui::vec2(9.0, 9.0));
+                                painter.rect_filled(hr, egui::CornerRadius::same(1), Color32::WHITE);
+                                painter.rect_stroke(
+                                    hr,
+                                    egui::CornerRadius::same(1),
+                                    Stroke::new(1.6, PREVIEW_DASH_COLOR),
+                                    StrokeKind::Inside,
+                                );
+                            }
                         }
                     }
                 }
