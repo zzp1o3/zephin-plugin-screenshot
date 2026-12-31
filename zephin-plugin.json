@@ -3,7 +3,7 @@
   "id": "com.zephin.screenshot",
   "name": "截图",
   "description": "截图 / 录屏 / 滚动长截图：自动框选、聚焦窗口、标注、复制保存固定、MP4/GIF 录屏、自动滚动拼接。",
-  "version": "1.10.0",
+  "version": "1.11.0",
   "min_host_version": "0.1.0",
   "author": {
     "name": "Zephin",
@@ -274,32 +274,38 @@
       {
         "id": "capture",
         "title": "区域/窗口截图",
-        "default_hotkey": "Ctrl+Alt+S"
+        "default_hotkey": "Ctrl+Alt+S",
+        "tab": "shot"
       },
       {
         "id": "capture_fullscreen",
         "title": "整屏截图",
-        "default_hotkey": "Ctrl+Alt+F"
+        "default_hotkey": "Ctrl+Alt+F",
+        "tab": "shot"
       },
       {
         "id": "record",
         "title": "区域/窗口录屏",
-        "default_hotkey": "Ctrl+Alt+R"
+        "default_hotkey": "Ctrl+Alt+R",
+        "tab": "record"
       },
       {
         "id": "scroll_capture",
         "title": "滚动长截图",
-        "default_hotkey": "Ctrl+Alt+L"
+        "default_hotkey": "Ctrl+Alt+L",
+        "tab": "shot"
       },
       {
         "id": "capture_focused_window",
         "title": "聚焦窗口截图",
-        "default_hotkey": "Ctrl+Alt+W"
+        "default_hotkey": "Ctrl+Alt+W",
+        "tab": "shot"
       },
       {
         "id": "capture_last_selection",
         "title": "上次选区截图",
-        "default_hotkey": "Ctrl+Alt+Z"
+        "default_hotkey": "Ctrl+Alt+Z",
+        "tab": "shot"
       }
     ]
   }

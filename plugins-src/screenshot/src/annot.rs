@@ -44,7 +44,10 @@ pub const TOOL_GROUPS: &[ToolGroup] = &[
     ToolGroup { default: Tool::Ellipse, tools: &[Tool::Ellipse] },
     ToolGroup { default: Tool::Arrow, tools: &[Tool::Arrow] },
     ToolGroup { default: Tool::Line, tools: &[Tool::Line] },
-    ToolGroup { default: Tool::Pen, tools: &[Tool::Pen] },
+    ToolGroup {
+        default: Tool::Pen,
+        tools: &[Tool::Pen, Tool::HighlightPen, Tool::Laser],
+    },
     ToolGroup { default: Tool::Highlight, tools: &[Tool::Highlight] },
     ToolGroup {
         default: Tool::Mosaic,
@@ -52,7 +55,7 @@ pub const TOOL_GROUPS: &[ToolGroup] = &[
     },
     ToolGroup {
         default: Tool::Text,
-        tools: &[Tool::Text, Tool::Bubble],
+        tools: &[Tool::Text, Tool::Bubble, Tool::Watermark],
     },
     ToolGroup { default: Tool::Number, tools: &[Tool::Number] },
     ToolGroup {
@@ -61,9 +64,6 @@ pub const TOOL_GROUPS: &[ToolGroup] = &[
     },
     ToolGroup { default: Tool::Spotlight, tools: &[Tool::Spotlight] },
     ToolGroup { default: Tool::Measure, tools: &[Tool::Measure] },
-    ToolGroup { default: Tool::Watermark, tools: &[Tool::Watermark] },
-    ToolGroup { default: Tool::HighlightPen, tools: &[Tool::HighlightPen] },
-    ToolGroup { default: Tool::Laser, tools: &[Tool::Laser] },
     ToolGroup {
         default: Tool::Eraser,
         tools: &[Tool::Eraser, Tool::EraserRect],

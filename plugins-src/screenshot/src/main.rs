@@ -637,6 +637,7 @@ fn history_list(settings: &Settings, shots: bool) -> Value {
                 "description": path,
                 "status": if shots { "截图" } else { "录屏" },
                 "status_kind": "info",
+                "preview": if shots { path } else { "" },
             }))
         })
         .collect();
