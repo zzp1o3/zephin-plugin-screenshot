@@ -2672,9 +2672,13 @@ impl ShotApp {
                         let dy = (p.y - start_ptr.y)
                             .clamp(screen.top() - orig.top(), screen.bottom() - orig.bottom());
                         let new_sel = orig.translate(egui::vec2(dx, dy));
-                        let move_delta = new_sel.min - orig.min;
-                        for (r, _) in &mut self.region_ops {
-                            *r = r.translate(move_delta);
+                        // 只平移「本帧相对上一帧」的增量，避免每帧重复叠加总位移导致高亮区域飞走
+                        let prev_min = self.selection.map(|s| s.min).unwrap_or(orig.min);
+                        let step = new_sel.min - prev_min;
+                        if step != egui::Vec2::ZERO {
+                            for (r, _) in &mut self.region_ops {
+                                *r = r.translate(step);
+                            }
                         }
                         self.selection = Some(new_sel);
                     }
