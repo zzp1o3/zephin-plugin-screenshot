@@ -2318,55 +2318,21 @@ impl eframe::App for ShotApp {
                 if let Some(ann) = self.preview_annotation(d) {
                     ann.paint(&clip, &self.img, screen);
                 }
-                // 马赛克框选时用高对比红框标出当前框选区域（白描边 + 红框）
+                // 马赛克框选时用蓝色虚线框标出当前框选区域（预警式临时框）
                 if self.tool == Tool::Mosaic && self.mode != OverlayMode::Record {
                     let rect = Rect::from_two_pos(d.start, d.current).intersect(sel);
                     if rect.width() > 1.0 && rect.height() > 1.0 {
-                        painter.rect_stroke(
-                            rect,
-                            egui::CornerRadius::ZERO,
-                            Stroke::new(3.5, Color32::WHITE),
-                            StrokeKind::Outside,
-                        );
-                        painter.rect_stroke(
-                            rect,
-                            egui::CornerRadius::ZERO,
-                            Stroke::new(2.5, Color32::from_rgb(255, 45, 60)),
-                            StrokeKind::Outside,
-                        );
+                        dashed_rect_stroke(&painter, rect, PREVIEW_DASH_COLOR, 2.0, 8.0, 6.0);
                     }
                 }
             }
-            // 橡皮悬停删除预览：高亮即将被删除的元素
+            // 橡皮悬停删除预览：仅对即将被删除的元素做蓝色虚线描边（不填充）
             if !self.frozen && self.tool == Tool::Eraser {
                 if let Some(p) = pointer_pos {
                     if sel.contains(p) {
                         if let Some(idx) = self.eraser_target(p, &painter) {
-                            let b = self.annotations[idx].bounds(&painter).expand(5.0);
-                            painter.rect_filled(
-                                b,
-                                egui::CornerRadius::same(6),
-                                Color32::from_rgba_unmultiplied(255, 45, 60, 46),
-                            );
-                            painter.rect_stroke(
-                                b,
-                                egui::CornerRadius::same(6),
-                                Stroke::new(2.0, Color32::from_rgb(255, 60, 72)),
-                                StrokeKind::Outside,
-                            );
-                            let label_pos = Pos2::new(b.left(), (b.top() - 22.0).max(screen.top() + 4.0));
-                            painter.rect_filled(
-                                Rect::from_min_size(label_pos, egui::vec2(58.0, 18.0)),
-                                egui::CornerRadius::same(4),
-                                Color32::from_rgba_unmultiplied(200, 36, 48, 225),
-                            );
-                            painter.text(
-                                label_pos + egui::vec2(29.0, 9.0),
-                                egui::Align2::CENTER_CENTER,
-                                "将删除",
-                                FontId::proportional(11.0),
-                                Color32::WHITE,
-                            );
+                            let b = self.annotations[idx].bounds(&painter).expand(4.0);
+                            dashed_rect_stroke(&painter, b, PREVIEW_DASH_COLOR, 2.0, 7.0, 5.0);
                         }
                     }
                 }
@@ -2654,6 +2620,29 @@ impl ShotApp {
     }
 
 
+}
+
+/// 预警/临时预览统一用色（Ant Design 蓝），不填充，仅虚线描边。
+const PREVIEW_DASH_COLOR: Color32 = Color32::from_rgb(24, 144, 255);
+
+/// 沿矩形四边绘制等距虚线描边（无填充、不参与导出）。
+fn dashed_rect_stroke(
+    painter: &egui::Painter,
+    rect: Rect,
+    color: Color32,
+    width: f32,
+    dash: f32,
+    gap: f32,
+) {
+    let pts = [
+        rect.left_top(),
+        rect.right_top(),
+        rect.right_bottom(),
+        rect.left_bottom(),
+        rect.left_top(),
+    ];
+    let shapes = egui::Shape::dashed_line(&pts, Stroke::new(width, color), dash, gap);
+    painter.extend(shapes);
 }
 
 fn handle_square(painter: &egui::Painter, p: Pos2, accent: Color32) {
