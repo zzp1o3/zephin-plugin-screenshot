@@ -125,7 +125,7 @@ pub enum Shape {
     /// 括号（大括号）标注
     Bracket { a: Pos2, b: Pos2 },
     /// 聚光圈（选区其余部分压暗）
-    Spotlight { a: Pos2, b: Pos2 },
+    Spotlight { a: Pos2, b: Pos2, kind: u8, points: Vec<Pos2> },
     /// 测距标注
     Measure { a: Pos2, b: Pos2 },
     /// 斜向重复水印
@@ -165,6 +165,8 @@ pub struct Annotation {
     pub radius: f32,
     /// 马赛克块大小（0 = 自动）
     pub mosaic_block: f32,
+    /// 聚光灯形状：0 椭圆 / 1 矩形 / 2 圆角矩形 / 3 手绘
+    pub spot_shape: u8,
 }
 
 impl Annotation {
@@ -190,6 +192,7 @@ impl Annotation {
             text_stroke: false,
             radius: 0.0,
             mosaic_block: 0.0,
+            spot_shape: 0,
         }
     }
 }
@@ -639,43 +642,101 @@ fn symbol_radius(font_size: f32) -> f32 {
     (font_size * 1.0).max(14.0)
 }
 
-fn paint_symbol(painter: &egui::Painter, center: Pos2, kind: u8, font_size: f32, color: Color32, rot: f32) {
+#[allow(clippy::too_many_arguments)]
+fn paint_symbol(
+    painter: &egui::Painter,
+    center: Pos2,
+    kind: u8,
+    font_size: f32,
+    color: Color32,
+    rot: f32,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    strike: bool,
+    text_bg: bool,
+    text_stroke: bool,
+) {
     let r = symbol_radius(font_size);
-    let stroke = Stroke::new((font_size * 0.16).max(2.0), color);
-    let rp = |x: f32, y: f32| -> Pos2 { center + rot_vec(egui::vec2(x, y), rot) };
-    match kind {
-        0 => {
-            painter.line_segment([rp(-r * 0.6, 0.02 * r), rp(-0.15 * r, r * 0.5)], stroke);
-            painter.line_segment([rp(-0.15 * r, r * 0.5), rp(r * 0.7, -r * 0.55)], stroke);
-        }
-        1 => {
-            painter.line_segment([rp(-r * 0.55, -r * 0.55), rp(r * 0.55, r * 0.55)], stroke);
-            painter.line_segment([rp(r * 0.55, -r * 0.55), rp(-r * 0.55, r * 0.55)], stroke);
-        }
-        4 => {
-            let mut pts = Vec::new();
-            for i in 0..10 {
-                let ang = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
-                let rad = if i % 2 == 0 { r } else { r * 0.42 };
-                pts.push(rp(ang.cos() * rad, ang.sin() * rad));
+    let base_w = (font_size * 0.16).max(2.0) * if bold { 1.65 } else { 1.0 };
+    let skew = if italic { 0.20 } else { 0.0 };
+    // 本地坐标 -> 屏幕：先斜切（模拟斜体）再绕中心旋转
+    let rp = |x: f32, y: f32| -> Pos2 {
+        let lx = x - y * skew;
+        center + rot_vec(egui::vec2(lx, y), rot)
+    };
+    let lum = color.r() as u32 + color.g() as u32 + color.b() as u32;
+    let contrast = if lum > 380 { Color32::from_rgb(20, 20, 20) } else { Color32::WHITE };
+    if text_bg {
+        let corners = [rp(-r * 1.2, -r * 1.2), rp(r * 1.2, -r * 1.2), rp(r * 1.2, r * 1.2), rp(-r * 1.2, r * 1.2)];
+        painter.add(egui::Shape::convex_polygon(
+            corners.to_vec(),
+            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 64),
+            Stroke::NONE,
+        ));
+    }
+    // 矢量符号绘制（可叠加描边层）
+    let draw_vec = |stroke_w: f32, col: Color32| {
+        let stroke = Stroke::new(stroke_w, col);
+        match kind {
+            2 | 3 => {
+                let ch = if kind == 2 { "?" } else { "!" };
+                let mut job = egui::text::LayoutJob::default();
+                job.append(
+                    ch,
+                    0.0,
+                    egui::TextFormat {
+                        font_id: FontId::proportional(font_size * 1.35),
+                        color: col,
+                        italics: italic,
+                        underline: if underline { Stroke::new(1.5, col) } else { Stroke::NONE },
+                        strikethrough: if strike { Stroke::new(1.5, col) } else { Stroke::NONE },
+                        ..Default::default()
+                    },
+                );
+                let galley = painter.layout_job(job);
+                let local = center - galley.size() * 0.5;
+                let rpos = if rot.abs() < 1e-4 { local } else { rot_pt(local, center, rot) };
+                let mut ts = egui::epaint::TextShape::new(rpos, galley, col);
+                ts.angle = rot;
+                painter.add(egui::Shape::Text(ts));
             }
-            painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+            4 => {
+                let mut pts = Vec::new();
+                for i in 0..10 {
+                    let ang = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
+                    let rad = if i % 2 == 0 { r } else { r * 0.42 };
+                    pts.push(rp(ang.cos() * rad, ang.sin() * rad));
+                }
+                painter.add(egui::Shape::convex_polygon(pts, col, Stroke::NONE));
+            }
+            5 => {
+                let tip = rp(r * 0.8, 0.0);
+                painter.line_segment([rp(-r * 0.7, 0.0), tip], stroke);
+                painter.line_segment([tip, rp(r * 0.25, -r * 0.5)], stroke);
+                painter.line_segment([tip, rp(r * 0.25, r * 0.5)], stroke);
+            }
+            1 => {
+                painter.line_segment([rp(-r * 0.55, -r * 0.55), rp(r * 0.55, r * 0.55)], stroke);
+                painter.line_segment([rp(r * 0.55, -r * 0.55), rp(-r * 0.55, r * 0.55)], stroke);
+            }
+            _ => {
+                painter.line_segment([rp(-r * 0.6, 0.02 * r), rp(-0.15 * r, r * 0.5)], stroke);
+                painter.line_segment([rp(-0.15 * r, r * 0.5), rp(r * 0.7, -r * 0.55)], stroke);
+            }
         }
-        5 => {
-            let tip = rp(r * 0.8, 0.0);
-            painter.line_segment([rp(-r * 0.7, 0.0), tip], stroke);
-            painter.line_segment([tip, rp(r * 0.25, -r * 0.5)], stroke);
-            painter.line_segment([tip, rp(r * 0.25, r * 0.5)], stroke);
-        }
-        _ => {
-            let ch = if kind == 2 { "?" } else { "!" };
-            let galley = painter.layout_no_wrap(ch.to_string(), FontId::proportional(font_size * 1.35), color);
-            let local = center - galley.size() * 0.5;
-            let rpos = if rot.abs() < 1e-4 { local } else { center + rot_vec(local - center, rot) };
-            let mut ts = egui::epaint::TextShape::new(rpos, galley, color);
-            ts.angle = rot;
-            painter.add(egui::Shape::Text(ts));
-        }
+    };
+    if text_stroke {
+        draw_vec(base_w + (font_size * 0.22).max(3.0), contrast);
+    }
+    draw_vec(base_w, color);
+    if underline {
+        let u = Stroke::new((font_size * 0.1).max(1.5), color);
+        painter.line_segment([rp(-r * 0.8, r * 1.05), rp(r * 0.8, r * 1.05)], u);
+    }
+    if strike {
+        let u = Stroke::new((font_size * 0.1).max(1.5), color);
+        painter.line_segment([rp(-r * 0.85, 0.0), rp(r * 0.85, 0.0)], u);
     }
 }
 
@@ -731,8 +792,23 @@ impl Annotation {
             Shape::Bubble { pos, text } => {
                 bubble_rect(*pos, text, self.font_size, painter).expand(2.0)
             }
-            Shape::Bracket { a, b } | Shape::Spotlight { a, b } | Shape::Measure { a, b } => {
+            Shape::Bracket { a, b } | Shape::Measure { a, b } => {
                 Rect::from_two_pos(*a, *b).expand(pad + 10.0)
+            }
+            Shape::Spotlight { a, b, kind, points } => {
+                if *kind == 3 && !points.is_empty() {
+                    let mut min = Pos2::new(f32::INFINITY, f32::INFINITY);
+                    let mut max = Pos2::new(f32::NEG_INFINITY, f32::NEG_INFINITY);
+                    for p in points {
+                        min.x = min.x.min(p.x);
+                        min.y = min.y.min(p.y);
+                        max.x = max.x.max(p.x);
+                        max.y = max.y.max(p.y);
+                    }
+                    Rect::from_min_max(min, max).expand(pad + 10.0)
+                } else {
+                    Rect::from_two_pos(*a, *b).expand(pad + 10.0)
+                }
             }
             Shape::Watermark { pos, .. } => {
                 Rect::from_min_size(*pos, egui::vec2(320.0, 120.0))
@@ -778,9 +854,16 @@ impl Annotation {
             | Shape::Watermark { pos, .. } => {
                 *pos += delta;
             }
-            Shape::Bracket { a, b } | Shape::Spotlight { a, b } | Shape::Measure { a, b } => {
+            Shape::Bracket { a, b } | Shape::Measure { a, b } => {
                 *a += delta;
                 *b += delta;
+            }
+            Shape::Spotlight { a, b, points, .. } => {
+                *a += delta;
+                *b += delta;
+                for p in points.iter_mut() {
+                    *p += delta;
+                }
             }
         }
     }
@@ -832,9 +915,16 @@ impl Annotation {
                 let scale = ((sx + sy) * 0.5).clamp(0.2, 8.0);
                 self.font_size = (self.font_size * scale).clamp(8.0, 240.0);
             }
-            Shape::Bracket { a, b } | Shape::Spotlight { a, b } | Shape::Measure { a, b } => {
+            Shape::Bracket { a, b } | Shape::Measure { a, b } => {
                 *a = map(*a);
                 *b = map(*b);
+            }
+            Shape::Spotlight { a, b, points, .. } => {
+                *a = map(*a);
+                *b = map(*b);
+                for p in points.iter_mut() {
+                    *p = map(*p);
+                }
             }
             Shape::Watermark { pos, .. } => {
                 *pos = new.min;
@@ -983,17 +1073,9 @@ impl Annotation {
             }
             Shape::Bubble { .. } => self.local_bounds(painter).contains(pos),
             Shape::Bracket { a, b } => near_polyline(pos, &bracket_points(*a, *b), tol),
-            Shape::Spotlight { a, b } => {
-                let rect = Rect::from_two_pos(*a, *b);
-                let c = rect.center();
-                let rx = (rect.width() * 0.5).max(0.5);
-                let ry = (rect.height() * 0.5).max(0.5);
-                let mut pts = Vec::with_capacity(65);
-                for i in 0..=64 {
-                    let t = i as f32 / 64.0 * std::f32::consts::TAU;
-                    pts.push(Pos2::new(c.x + rx * t.cos(), c.y + ry * t.sin()));
-                }
-                near_polyline(pos, &pts, tol)
+            Shape::Spotlight { a, b, kind, points } => {
+                let poly = spotlight_polygon(*kind, *a, *b, points);
+                near_polyline(pos, &poly, tol.max(4.0))
             }
             Shape::Measure { a, b } => near_segment(pos, *a, *b, tol),
             Shape::Watermark { pos: wp, .. } => {
@@ -1153,25 +1235,56 @@ impl Annotation {
             Shape::Number { pos, n } => {
                 let r = number_radius(self.font_size);
                 let c = if rot.abs() < 1e-4 { *pos } else { rot_pt(*pos, pivot, rot) };
+                if self.text_bg {
+                    let bg = Rect::from_center_size(c, egui::vec2(r * 2.3, r * 2.3));
+                    painter.rect_filled(bg, egui::CornerRadius::same(4), fill_alpha(64));
+                }
                 painter.circle_filled(c, r, self.color);
-                let galley = painter.layout_no_wrap(
-                    n.to_string(),
-                    FontId::proportional((self.font_size * 0.9).max(10.0)),
+                let lines = layout_text_lines(
+                    painter,
+                    &n.to_string(),
+                    (self.font_size * 0.9).max(10.0),
                     Color32::WHITE,
+                    self.italic,
+                    self.underline,
+                    self.strike,
                 );
-                let local = c - galley.size() * 0.5;
-                if rot.abs() < 1e-4 {
-                    painter.galley(local, galley, Color32::WHITE);
-                } else {
-                    let rp = pivot + rot_vec(local - pivot, rot);
-                    let mut ts = egui::epaint::TextShape::new(rp, galley, Color32::WHITE);
-                    ts.angle = rot;
-                    painter.add(egui::Shape::Text(ts));
+                let size = text_block_size(&lines);
+                let lum = self.color.r() as u32 + self.color.g() as u32 + self.color.b() as u32;
+                let outline_c = if lum > 380 { Color32::from_rgb(20, 20, 20) } else { Color32::from_rgb(40, 40, 40) };
+                let mut y = c.y - size.y * 0.5;
+                for g in &lines {
+                    let p = Pos2::new(c.x - g.size().x * 0.5, y);
+                    let lh = g.size().y;
+                    if self.text_stroke {
+                        for (dx, dy) in [(-1.2, 0.0), (1.2, 0.0), (0.0, -1.2), (0.0, 1.2)] {
+                            draw_text_line(painter, p + egui::vec2(dx, dy), g.clone(), outline_c, rot, pivot);
+                        }
+                    }
+                    draw_text_line(painter, p, g.clone(), Color32::WHITE, rot, pivot);
+                    if self.bold {
+                        let off = rot_vec(egui::vec2(0.7, 0.0), rot);
+                        draw_text_line(painter, p + off, g.clone(), Color32::WHITE, rot, pivot);
+                    }
+                    y += lh;
                 }
             }
             Shape::Symbol { pos, kind } => {
                 let c = if rot.abs() < 1e-4 { *pos } else { rot_pt(*pos, pivot, rot) };
-                paint_symbol(painter, c, *kind, self.font_size, self.color, rot);
+                paint_symbol(
+                    painter,
+                    c,
+                    *kind,
+                    self.font_size,
+                    self.color,
+                    rot,
+                    self.bold,
+                    self.italic,
+                    self.underline,
+                    self.strike,
+                    self.text_bg,
+                    self.text_stroke,
+                );
             }
             Shape::Bubble { pos, text } => {
                 let rect = bubble_rect(*pos, text, self.font_size, painter);
@@ -1217,33 +1330,12 @@ impl Annotation {
                     .collect();
                 paint_path(painter, &pts, self.color, self.width, self.dash, false);
             }
-            Shape::Spotlight { a, b } => {
-                let rect = Rect::from_two_pos(*a, *b);
-                let c = rect.center();
-                let rx = (rect.width() * 0.5).max(1.0);
-                let ry = (rect.height() * 0.5).max(1.0);
-                let diag = win_rect.size().length().max(1.0);
-                let n = 64;
-                let rp = |p: Pos2| if rot.abs() < 1e-4 { p } else { rot_pt(p, pivot, rot) };
-                for i in 0..n {
-                    let t0 = i as f32 / n as f32 * std::f32::consts::TAU;
-                    let t1 = (i + 1) as f32 / n as f32 * std::f32::consts::TAU;
-                    let p0 = rp(Pos2::new(c.x + rx * t0.cos(), c.y + ry * t0.sin()));
-                    let p1 = rp(Pos2::new(c.x + rx * t1.cos(), c.y + ry * t1.sin()));
-                    let o0 = rp(Pos2::new(c.x + t0.cos() * diag, c.y + t0.sin() * diag));
-                    let o1 = rp(Pos2::new(c.x + t1.cos() * diag, c.y + t1.sin() * diag));
-                    painter.add(egui::Shape::convex_polygon(
-                        vec![p0, p1, o1, o0],
-                        Color32::from_black_alpha(150),
-                        Stroke::NONE,
-                    ));
-                }
-                let mut ring = Vec::with_capacity(64);
-                for i in 0..64 {
-                    let t = i as f32 / 64.0 * std::f32::consts::TAU;
-                    ring.push(rp(Pos2::new(c.x + rx * t.cos(), c.y + ry * t.sin())));
-                }
-                paint_path(painter, &ring, self.color, self.width.max(2.0), 0, true);
+            Shape::Spotlight { a, b, kind, points } => {
+                let poly: Vec<Pos2> = spotlight_polygon(*kind, *a, *b, points)
+                    .into_iter()
+                    .map(|p| if rot.abs() < 1e-4 { p } else { rot_pt(p, pivot, rot) })
+                    .collect();
+                paint_spotlight(painter, &poly, win_rect, self.color, self.width.max(2.0));
             }
             Shape::Measure { a, b } => {
                 let (ra, rb) = if rot.abs() < 1e-4 {
@@ -1269,7 +1361,7 @@ impl Annotation {
             Shape::Watermark { pos, text } => {
                 // 水印平铺覆盖整个选区（由外部裁剪到选区范围），pos 作为平铺起始锚点
                 let area = win_rect;
-                let lines = layout_text_lines(painter, text, self.font_size.max(12.0), self.color.gamma_multiply(0.35), self.italic, false, false);
+                let lines = layout_text_lines(painter, text, self.font_size.max(12.0), self.color.gamma_multiply(0.35), self.italic, self.underline, self.strike);
                 if let Some(g) = lines.first() {
                     let gw = g.size().x.max(40.0);
                     let step_x = gw + 40.0;
@@ -1293,6 +1385,11 @@ impl Annotation {
                             let mut ts = egui::epaint::TextShape::new(rp, g.clone(), self.color);
                             ts.angle = -0.45 + rot;
                             painter.add(egui::Shape::Text(ts));
+                            if self.bold {
+                                let mut ts2 = egui::epaint::TextShape::new(rp + egui::vec2(0.8, 0.0), g.clone(), self.color);
+                                ts2.angle = -0.45 + rot;
+                                painter.add(egui::Shape::Text(ts2));
+                            }
                             x += step_x;
                         }
                         y += step_y;
@@ -1326,6 +1423,119 @@ fn near_polyline(p: Pos2, pts: &[Pos2], tol: f32) -> bool {
 
 pub fn number_radius(font_size: f32) -> f32 {
     (font_size * 0.78).max(11.0)
+}
+
+/// 聚光灯外形多边形：0 椭圆 / 1 矩形 / 2 圆角矩形 / 3 手绘多边形。
+fn spotlight_polygon(kind: u8, a: Pos2, b: Pos2, points: &[Pos2]) -> Vec<Pos2> {
+    match kind {
+        3 => {
+            if points.len() >= 3 {
+                points.to_vec()
+            } else {
+                let r = Rect::from_two_pos(a, b);
+                vec![r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()]
+            }
+        }
+        1 => {
+            let r = Rect::from_two_pos(a, b);
+            vec![r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()]
+        }
+        2 => {
+            let r = Rect::from_two_pos(a, b);
+            let rad = (r.width().min(r.height()) * 0.18).max(2.0).min(r.width() * 0.5).min(r.height() * 0.5);
+            let corners = [
+                (Pos2::new(r.right() - rad, r.top() + rad), -std::f32::consts::FRAC_PI_2),
+                (Pos2::new(r.right() - rad, r.bottom() - rad), 0.0_f32),
+                (Pos2::new(r.left() + rad, r.bottom() - rad), std::f32::consts::FRAC_PI_2),
+                (Pos2::new(r.left() + rad, r.top() + rad), std::f32::consts::PI),
+            ];
+            let mut pts = Vec::new();
+            for (c, start_a) in corners {
+                for i in 0..=8 {
+                    let ang = start_a + i as f32 / 8.0 * std::f32::consts::FRAC_PI_2;
+                    pts.push(Pos2::new(c.x + rad * ang.cos(), c.y + rad * ang.sin()));
+                }
+            }
+            pts
+        }
+        _ => {
+            let rect = Rect::from_two_pos(a, b);
+            let c = rect.center();
+            let rx = (rect.width() * 0.5).max(1.0);
+            let ry = (rect.height() * 0.5).max(1.0);
+            let mut pts = Vec::with_capacity(64);
+            for i in 0..64 {
+                let t = i as f32 / 64.0 * std::f32::consts::TAU;
+                pts.push(Pos2::new(c.x + rx * t.cos(), c.y + ry * t.sin()));
+            }
+            pts
+        }
+    }
+}
+
+/// 聚光效果：在区域内把多边形外部压暗（扫描线求区间，任意凸/凹多边形都正确且不重复叠加），再描边。
+fn paint_spotlight(painter: &egui::Painter, poly: &[Pos2], area: Rect, color: Color32, width: f32) {
+    if poly.len() < 3 || area.width() <= 0.0 || area.height() <= 0.0 {
+        return;
+    }
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for p in poly {
+        min_x = min_x.min(p.x);
+        max_x = max_x.max(p.x);
+        min_y = min_y.min(p.y);
+        max_y = max_y.max(p.y);
+    }
+    let dim = Color32::from_black_alpha(150);
+    let step = 3.0_f32;
+    let _ = (min_x, max_x, min_y, max_y);
+    let mut y = area.top();
+    let y_end = area.bottom();
+    while y < y_end {
+        let sy = y + step * 0.5;
+        let mut xs: Vec<f32> = Vec::new();
+        for i in 0..poly.len() {
+            let p0 = poly[i];
+            let p1 = poly[(i + 1) % poly.len()];
+            if (p0.y <= sy && p1.y > sy) || (p1.y <= sy && p0.y > sy) {
+                let t = (sy - p0.y) / (p1.y - p0.y);
+                xs.push(p0.x + t * (p1.x - p0.x));
+            }
+        }
+        xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let row_top = y.max(area.top());
+        let row_bottom = (y + step).min(area.bottom());
+        if row_bottom > row_top {
+            let mut cursor = area.left();
+            let mut idx = 0;
+            while idx + 1 < xs.len() {
+                let x0 = xs[idx].max(area.left());
+                let x1 = xs[idx + 1].min(area.right());
+                if x0 > cursor {
+                    painter.rect_filled(
+                        Rect::from_min_max(Pos2::new(cursor, row_top), Pos2::new(x0, row_bottom)),
+                        egui::CornerRadius::ZERO,
+                        dim,
+                    );
+                }
+                cursor = cursor.max(x1);
+                idx += 2;
+            }
+            if cursor < area.right() {
+                painter.rect_filled(
+                    Rect::from_min_max(Pos2::new(cursor, row_top), Pos2::new(area.right(), row_bottom)),
+                    egui::CornerRadius::ZERO,
+                    dim,
+                );
+            }
+        }
+        y += step;
+    }
+    let mut path: Vec<Pos2> = poly.to_vec();
+    path.push(poly[0]);
+    paint_path(painter, &path, color, width, 0, false);
 }
 
 /// 马赛克：按逻辑网格采样原图像素并铺色块（预览与导出截图一致）。

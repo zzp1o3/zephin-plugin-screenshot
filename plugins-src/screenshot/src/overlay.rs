@@ -559,6 +559,11 @@ struct ShotApp {
     radius: f32,
     /// 马赛克块大小默认值（0=自动）
     mosaic_block: f32,
+    /// 聚光灯形状默认值：0 椭圆 / 1 矩形 / 2 圆角矩形 / 3 手绘
+    spotlight_kind: u8,
+    /// 选中文字类元素时的快捷输入框（单行实时编辑）
+    quick_edit_active: Option<usize>,
+    quick_focus: bool,
     /// 最近使用的颜色
     recent_colors: Vec<Color32>,
     /// OCR 异步识别
@@ -676,6 +681,9 @@ impl ShotApp {
             text_stroke: false,
             radius: 0.0,
             mosaic_block: 0.0,
+            spotlight_kind: 0,
+            quick_edit_active: None,
+            quick_focus: false,
             recent_colors: Vec::new(),
             ocr_busy: false,
             ocr_rx: None,
@@ -897,7 +905,7 @@ impl ShotApp {
             Tool::Highlight => Shape::Highlight { a, b },
             Tool::Mosaic => Shape::Mosaic { a, b },
             Tool::Bracket => Shape::Bracket { a, b },
-            Tool::Spotlight => Shape::Spotlight { a, b },
+            Tool::Spotlight => Shape::Spotlight { a, b, kind: self.spotlight_kind, points: d.points.clone() },
             Tool::Measure => Shape::Measure { a, b },
             _ => return None,
         };
@@ -921,6 +929,7 @@ impl ShotApp {
             text_stroke: self.text_stroke,
             radius: self.radius,
             mosaic_block: self.mosaic_block,
+            spot_shape: self.spotlight_kind,
         })
     }
 
@@ -930,6 +939,7 @@ impl ShotApp {
         };
         let valid = match self.tool {
             Tool::Pen => d.points.len() >= 2,
+            Tool::Spotlight if self.spotlight_kind == 3 => d.points.len() >= 3,
             _ => (d.current - d.start).length() >= 2.5,
         };
         if !valid {
@@ -1752,6 +1762,10 @@ impl ShotApp {
         if self.editing.is_some() {
             return;
         }
+        // 快捷输入框（或取色器等）聚焦时不要把按键当成工具快捷键
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
         let ctrl = ctx.input(|i| i.modifiers.ctrl);
         let shift = ctx.input(|i| i.modifiers.shift);
         let pressed = |key: egui::Key| ctx.input(|i| i.key_pressed(key));
@@ -1947,6 +1961,21 @@ impl ShotApp {
     fn handle_pointer(&mut self, ui: &mut egui::Ui, screen: Rect) {
         if self.frozen || self.ocr_panel {
             return;
+        }
+        // 指针位于任何 egui 浮层控件（工具栏、取色器弹窗、快捷输入框等）上时，
+        // 不把事件透传给下方画布，避免拖动取色浮窗时误拖元素。
+        let over_ui = ui.ctx().is_pointer_over_egui();
+        let interacting = self.sel_drag.is_some()
+            || self.drawing.is_some()
+            || self.ann_drag.is_some()
+            || self.ann_resize.is_some()
+            || self.ann_node.is_some()
+            || self.ann_rotate.is_some();
+        if over_ui && !interacting {
+            if self.editing.is_none() {
+                ui.ctx().set_cursor_icon(CursorIcon::Default);
+                return;
+            }
         }
         if self.editing.is_some() {
             // 文字编辑中：点击输入框外才提交，避免误画
@@ -2312,6 +2341,12 @@ impl ShotApp {
                                 .map(|(i, _)| i)
                             {
                                 self.selected_ann = Some(idx);
+                                if matches!(
+                                    self.annotations[idx].shape,
+                                    Shape::Text { .. } | Shape::Bubble { .. } | Shape::Watermark { .. }
+                                ) {
+                                    self.quick_focus = true;
+                                }
                                 self.press_candidate = None;
                                 self.snap_guides.clear();
                                 self.sel_drag = None;
@@ -2370,7 +2405,21 @@ impl ShotApp {
                                 self.annotations.push(ann);
                                 self.remember_color(self.color);
                             }
-                            Tool::Watermark => self.start_watermark(p),
+                            Tool::Watermark => {
+                                self.push_undo();
+                                let mut ann = Annotation::plain(
+                                    Shape::Watermark { pos: p, text: "机密".to_string() },
+                                    self.color,
+                                    self.width,
+                                    self.font_size.max(20.0),
+                                );
+                                ann.bold = true;
+                                self.annotations.push(ann);
+                                let idx = self.annotations.len() - 1;
+                                self.selected_ann = Some(idx);
+                                self.tool = Tool::Move;
+                                self.quick_focus = true;
+                            }
                             Tool::Number => {
                                 self.push_undo();
                                 let n = self.next_number;
@@ -2636,7 +2685,9 @@ impl ShotApp {
                         let cp = self.clamp_to_selection(p, sel);
                         if let Some(d) = &mut self.drawing {
                             d.current = cp;
-                            if self.tool == Tool::Pen {
+                            if self.tool == Tool::Pen
+                                || (self.tool == Tool::Spotlight && self.spotlight_kind == 3)
+                            {
                                 let last = d.points.last().copied().unwrap_or(cp);
                                 if (cp - last).length() >= 1.5 {
                                     d.points.push(cp);
@@ -2931,9 +2982,10 @@ impl ShotApp {
                     | Shape::Line { .. }
                     | Shape::Pen { .. }
                     | Shape::Mosaic { .. }
+                    | Shape::Spotlight { .. }
             )
         } else {
-            active_is_stroke || active_tool == Tool::Mosaic
+            active_is_stroke || active_tool == Tool::Mosaic || active_tool == Tool::Spotlight
         };
         let show_dash = if let Some(a) = selected_ann {
             matches!(
@@ -2966,6 +3018,19 @@ impl ShotApp {
         let orig_arrow = arrow_val;
         let active_color = selected_ann.map(|a| a.color).unwrap_or(self.color);
         let mut custom_color = active_color;
+        let quick_target: Option<(usize, String)> = self.selected_ann.and_then(|idx| {
+            let ann = self.annotations.get(idx)?;
+            match &ann.shape {
+                Shape::Text { text, .. } | Shape::Bubble { text, .. } | Shape::Watermark { text, .. } => {
+                    Some((idx, text.clone()))
+                }
+                _ => None,
+            }
+        });
+        let quick_idx = quick_target.as_ref().map(|(i, _)| *i);
+        let mut quick_text = quick_target.as_ref().map(|(_, t)| t.clone()).unwrap_or_default();
+        let orig_quick = quick_text.clone();
+        let mut quick_focus_req = self.quick_focus;
         let show_mosaic = match selected_ann.map(|a| &a.shape) {
             Some(Shape::Mosaic { .. }) => true,
             Some(_) => false,
@@ -2986,6 +3051,16 @@ impl ShotApp {
             .map(|a| a.mosaic_block)
             .unwrap_or(self.mosaic_block);
         let orig_mosaic = mosaic_val;
+        let show_spot = match selected_ann.map(|a| &a.shape) {
+            Some(Shape::Spotlight { .. }) => true,
+            Some(_) => false,
+            None => active_tool == Tool::Spotlight,
+        };
+        let mut spot_val = selected_ann
+            .filter(|a| matches!(a.shape, Shape::Spotlight { .. }))
+            .map(|a| a.spot_shape)
+            .unwrap_or(self.spotlight_kind);
+        let orig_spot = spot_val;
         let mut symbol_val = self.symbol_kind;
         if let Some(Shape::Symbol { kind, .. }) = selected_ann.map(|a| &a.shape) {
             symbol_val = *kind;
@@ -3196,6 +3271,15 @@ impl ShotApp {
                                         }
                                     }
                                 }
+                                if show_spot {
+                                    ui.label(egui::RichText::new("聚光").small().color(pal.muted));
+                                    for (label, val) in [("椭圆", 0u8), ("矩形", 1), ("圆角", 2), ("手绘", 3)] {
+                                        let btn = if spot_val == val { SoftButton::primary(label) } else { SoftButton::new(label) };
+                                        if ui.add(btn.small().min_size(egui::vec2(42.0, 24.0))).clicked() {
+                                            spot_val = val;
+                                        }
+                                    }
+                                }
                                 if show_mosaic {
                                     ui.label(egui::RichText::new("块大小").small().color(pal.muted));
                                     for (label, val) in [("小", 8.0_f32), ("中", 14.0), ("大", 24.0)] {
@@ -3281,9 +3365,47 @@ impl ShotApp {
                                 if ui.add(b.small().min_size(egui::vec2(42.0, 24.0))).clicked() { stroke_val = !stroke_val; }
                             });
                         }
+                        if quick_idx.is_some() {
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.label(egui::RichText::new("文字").small().color(pal.muted));
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(&mut quick_text)
+                                        .desired_width((TOOLBAR_W - 130.0).max(200.0))
+                                        .hint_text("在此直接修改文字，实时生效；双击元素可多行编辑"),
+                                );
+                                if quick_focus_req {
+                                    resp.request_focus();
+                                    quick_focus_req = false;
+                                }
+                            });
+                        }
                     });
             });
         self.toolbar_rect = area.response.rect;
+        if self.selected_ann.is_some() && self.quick_edit_active != quick_idx {
+            self.quick_edit_active = None;
+        }
+        if self.quick_focus && quick_idx.is_some() {
+            self.quick_focus = false;
+        }
+        if let Some(idx) = quick_idx {
+            if quick_text != orig_quick && idx < self.annotations.len() {
+                if self.quick_edit_active != Some(idx) {
+                    self.push_undo();
+                    self.quick_edit_active = Some(idx);
+                }
+                match &mut self.annotations[idx].shape {
+                    Shape::Text { text, .. }
+                    | Shape::Bubble { text, .. }
+                    | Shape::Watermark { text, .. } => {
+                        *text = quick_text;
+                    }
+                    _ => {}
+                }
+            }
+        }
         let style_changed = dash_val != orig_dash || filled_val != orig_filled || arrow_val != orig_arrow;
         if style_changed {
             if let Some(idx) = self.selected_ann {
@@ -3352,6 +3474,15 @@ impl ShotApp {
             } else {
                 self.mosaic_block = mosaic_val;
             }
+        }
+        if spot_val != orig_spot {
+            if let Some(idx) = self.selected_ann {
+                if self.annotations.get(idx).is_some() {
+                    self.push_undo();
+                    self.annotations[idx].spot_shape = spot_val;
+                }
+            }
+            self.spotlight_kind = spot_val;
         }
         if symbol_val != self.symbol_kind {
             if let Some(idx) = self.selected_ann {
