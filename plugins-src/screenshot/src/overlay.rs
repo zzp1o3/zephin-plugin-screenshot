@@ -390,8 +390,8 @@ struct ShotApp {
     selected_ann: Option<usize>,
     /// 正在拖动标注： (元素索引, 上一次指针位置)
     ann_drag: Option<(usize, Pos2)>,
-    /// 正在通过 8 向手柄缩放标注： (元素索引, 手柄, 原始外接框, 起始指针)
-    ann_resize: Option<(usize, AnnHandle, Rect, Pos2)>,
+    /// 正在通过 8 向手柄缩放标注： (元素索引, 手柄, 原始外接框, 起始指针, 原始标注副本)
+    ann_resize: Option<(usize, AnnHandle, Rect, Pos2, Annotation)>,
     undo_stack: Vec<Vec<Annotation>>,
     redo_stack: Vec<Vec<Annotation>>,
     drawing: Option<Drawing>,
@@ -1559,15 +1559,16 @@ impl ShotApp {
                         let painter = ui.painter().clone();
                         // 先检测已选元素的 8 向编辑手柄
                         if let Some(idx) = self.selected_ann {
-                            if let Some(ann) = self.annotations.get(idx) {
+                            let hit = self.annotations.get(idx).and_then(|ann| {
                                 let b = ann.bounds(&painter);
-                                if let Some(h) = hit_ann_handle(b, p, 7.0) {
-                                    self.push_undo();
-                                    self.sel_drag = None;
-                                    self.ann_drag = None;
-                                    self.ann_resize = Some((idx, h, b, p));
-                                    return;
-                                }
+                                hit_ann_handle(b, p, 7.0).map(|h| (h, b, ann.clone()))
+                            });
+                            if let Some((h, b, original)) = hit {
+                                self.push_undo();
+                                self.sel_drag = None;
+                                self.ann_drag = None;
+                                self.ann_resize = Some((idx, h, b, p, original));
+                                return;
                             }
                         }
                         // 再命中已有标注（按实际线条/可见区域），命中则选中并准备拖动
@@ -1670,7 +1671,11 @@ impl ShotApp {
 
         if down {
             if let Some(p) = pos {
-                if let Some((idx, handle, orig, start)) = self.ann_resize {
+                let resize_state = self
+                    .ann_resize
+                    .as_ref()
+                    .map(|(i, h, o, s, a)| (*i, *h, *o, *s, a.clone()));
+                if let Some((idx, handle, orig, start, orig_ann)) = resize_state {
                     if idx < self.annotations.len() {
                         let (mut l, mut t, mut r, mut b) =
                             (orig.left(), orig.top(), orig.right(), orig.bottom());
@@ -1706,7 +1711,10 @@ impl ShotApp {
                         }
                         let new_bounds =
                             Rect::from_min_max(Pos2::new(l, t), Pos2::new(r.max(l + 8.0), b.max(t + 8.0)));
-                        self.annotations[idx].resize_to_bounds(orig, new_bounds);
+                        // 始终基于「按下时的原始标注副本」映射到新外接框，避免在已缩放结果上反复缩放导致指数级跳动
+                        let mut updated = orig_ann;
+                        updated.resize_to_bounds(orig, new_bounds);
+                        self.annotations[idx] = updated;
                         ui.ctx().request_repaint();
                     } else {
                         self.ann_resize = None;
