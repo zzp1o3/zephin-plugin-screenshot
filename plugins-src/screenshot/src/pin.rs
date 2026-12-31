@@ -12,7 +12,7 @@ use eframe::egui::{
 use image::RgbaImage;
 
 /// 图片四周为背景光晕预留的逻辑像素。
-const GLOW_PAD: f32 = 14.0;
+const GLOW_PAD: f32 = 18.0;
 const MIN_ZOOM_PCT: f32 = 10.0;
 const MAX_ZOOM_PCT: f32 = 500.0;
 
@@ -29,10 +29,26 @@ struct PinApp {
     zoom_pct: f32,
     wheel_acc: f32,
     wheel_mode: u8,
+    /// 贴图整体透明度（0.2~1.0）
+    opacity: f32,
+    /// 共享 OCR 资源
+    shared_dir: String,
+    ocr_model: String,
+    data_dir: String,
+    ocr_busy: bool,
+    ocr_rx: Option<std::sync::mpsc::Receiver<Result<crate::ocr::OcrResult, String>>>,
 }
 
 impl PinApp {
-    fn new(ctx: &egui::Context, img: RgbaImage, size: egui::Vec2, save_dir: String) -> Self {
+    fn new(
+        ctx: &egui::Context,
+        img: RgbaImage,
+        size: egui::Vec2,
+        save_dir: String,
+        shared_dir: String,
+        ocr_model: String,
+        data_dir: String,
+    ) -> Self {
         let (w, h) = img.dimensions();
         let color_image = egui::ColorImage::from_rgba_unmultiplied(
             [w as usize, h as usize],
@@ -49,6 +65,83 @@ impl PinApp {
             zoom_pct: 100.0,
             wheel_acc: 0.0,
             wheel_mode: 0,
+            opacity: 1.0,
+            shared_dir,
+            ocr_model,
+            data_dir,
+            ocr_busy: false,
+            ocr_rx: None,
+        }
+    }
+
+    fn start_ocr(&mut self, ctx: &egui::Context) {
+        if self.ocr_busy {
+            return;
+        }
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!(
+            "zephin-pin-ocr-{}-{}.png",
+            std::process::id(),
+            chrono::Local::now().timestamp_millis()
+        ));
+        if let Err(err) = self.image.save_with_format(&path, image::ImageFormat::Png) {
+            self.feedback = Some((format!("OCR 准备失败：{err}"), true, Instant::now()));
+            return;
+        }
+        let shared = self.shared_dir.clone();
+        let data = self.data_dir.clone();
+        let model = self.ocr_model.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let res = crate::ocr::recognize(&shared, &data, &model, &path);
+            let _ = std::fs::remove_file(&path);
+            let _ = tx.send(res);
+        });
+        self.ocr_rx = Some(rx);
+        self.ocr_busy = true;
+        self.feedback = Some(("正在识别文字…".into(), false, Instant::now()));
+        ctx.request_repaint();
+    }
+
+    fn poll_ocr(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.ocr_rx else { return; };
+        match rx.try_recv() {
+            Ok(res) => {
+                self.ocr_rx = None;
+                self.ocr_busy = false;
+                match res {
+                    Ok(out) => {
+                        let text = out.joined_text();
+                        if text.trim().is_empty() {
+                            self.feedback = Some(("未识别到文字".into(), true, Instant::now()));
+                        } else if let Ok(mut cb) = arboard::Clipboard::new() {
+                            match cb.set_text(text.clone()) {
+                                Ok(()) => {
+                                    self.feedback = Some((
+                                        format!("OCR 已复制（{} 行）", out.lines.len()),
+                                        false,
+                                        Instant::now(),
+                                    ));
+                                }
+                                Err(err) => {
+                                    self.feedback = Some((format!("复制失败：{err}"), true, Instant::now()));
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self.feedback = Some((err, true, Instant::now()));
+                    }
+                }
+                ctx.request_repaint();
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(80));
+            }
+            Err(_) => {
+                self.ocr_rx = None;
+                self.ocr_busy = false;
+            }
         }
     }
 
@@ -94,27 +187,38 @@ impl eframe::App for PinApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.poll_ocr(&ctx);
         let full = ui.max_rect();
         let dark = ui.visuals().dark_mode;
         let painter = ui.painter().clone();
         let uv = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
         let image_rect = full.shrink(GLOW_PAD);
 
-        // 背景光晕：浅色模式黑色、深色模式白色；多层半透明矩形叠加出柔和过渡
-        let glow_rgb = if dark { 255u8 } else { 0u8 };
-        let layer_alpha = if dark { 10u8 } else { 12u8 };
-        let layers = GLOW_PAD as i32;
-        for k in (1..=layers).rev() {
-            let spread = k as f32 * 0.9;
-            let color = Color32::from_rgba_unmultiplied(glow_rgb, glow_rgb, glow_rgb, layer_alpha);
-            painter.rect_filled(image_rect.expand(spread), CornerRadius::same(6), color);
+        // 柔和投影：按二次衰减曲线叠加多层阴影（模拟上游高斯投影，而不是均匀叠矩形）
+        let op = self.opacity.clamp(0.2, 1.0);
+        let layers = 28i32;
+        let shadow_boost = if dark { 0.85_f32 } else { 1.0 };
+        for k in (0..layers).rev() {
+            let t = k as f32 / (layers - 1) as f32; // 0 内层 -> 1 外层
+            let spread = t * GLOW_PAD;
+            let falloff = (1.0 - t).powf(2.4);
+            let alpha = (falloff * 11.0 * shadow_boost * op).clamp(0.0, 255.0) as u8;
+            if alpha == 0 {
+                continue;
+            }
+            let color = Color32::from_rgba_unmultiplied(0, 0, 0, alpha);
+            let rect = image_rect
+                .expand(spread)
+                .translate(egui::vec2(0.0, 1.5 + t * 2.5));
+            painter.rect_filled(rect, CornerRadius::same(2), color);
         }
-
-        painter.image(self.tex.id(), image_rect, uv, Color32::WHITE);
+        // 图片本体（带整体透明度）
+        let img_tint = Color32::from_rgba_unmultiplied(255, 255, 255, (op * 255.0) as u8);
+        painter.image(self.tex.id(), image_rect, uv, img_tint);
         let border = if dark {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 80)
+            Color32::from_rgba_unmultiplied(255, 255, 255, (70.0 * op) as u8)
         } else {
-            Color32::from_rgba_unmultiplied(0, 0, 0, 45)
+            Color32::from_rgba_unmultiplied(0, 0, 0, (38.0 * op) as u8)
         };
         painter.rect_stroke(
             image_rect,
@@ -127,11 +231,11 @@ impl eframe::App for PinApp {
         let hovering_image = pointer.map(|p| image_rect.contains(p)).unwrap_or(false);
 
         // 悬浮在固定图上时显示「复制 / 保存」按钮（位于图片左上角内）
-        let btn_w = 48.0_f32;
+        let btn_w = 46.0_f32;
         let btn_h = 26.0_f32;
-        let btn_gap = 6.0_f32;
+        let btn_gap = 5.0_f32;
         let pill_pad = 5.0_f32;
-        let pill_w = btn_w * 2.0 + btn_gap + pill_pad * 2.0;
+        let pill_w = btn_w * 4.0 + btn_gap * 3.0 + pill_pad * 2.0;
         let pill_h = btn_h + pill_pad * 2.0;
         let pill = Rect::from_min_size(
             Pos2::new(image_rect.left() + 8.0, image_rect.top() + 8.0),
@@ -143,6 +247,14 @@ impl eframe::App for PinApp {
         );
         let save_rect = Rect::from_min_size(
             Pos2::new(copy_rect.right() + btn_gap, pill.top() + pill_pad),
+            egui::vec2(btn_w, btn_h),
+        );
+        let ocr_rect = Rect::from_min_size(
+            Pos2::new(save_rect.right() + btn_gap, pill.top() + pill_pad),
+            egui::vec2(btn_w, btn_h),
+        );
+        let alpha_rect = Rect::from_min_size(
+            Pos2::new(ocr_rect.right() + btn_gap, pill.top() + pill_pad),
             egui::vec2(btn_w, btn_h),
         );
 
@@ -190,11 +302,19 @@ impl eframe::App for PinApp {
         // 悬浮操作按钮：复制 / 保存
         let mut do_copy = false;
         let mut do_save = false;
+        let mut do_ocr = false;
+        let mut do_alpha = false;
         let copy_resp = ui
             .interact(copy_rect, egui::Id::unique("zephin_pin_copy"), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
         let save_resp = ui
             .interact(save_rect, egui::Id::unique("zephin_pin_save"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let ocr_resp = ui
+            .interact(ocr_rect, egui::Id::unique("zephin_pin_ocr"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let alpha_resp = ui
+            .interact(alpha_rect, egui::Id::unique("zephin_pin_alpha"), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
         if hovering_image {
             let pal = zephin_ui::theme::palette(dark);
@@ -213,6 +333,8 @@ impl eframe::App for PinApp {
             for (rect, label, hovered) in [
                 (copy_rect, "复制", copy_resp.hovered()),
                 (save_rect, "保存", save_resp.hovered()),
+                (ocr_rect, if self.ocr_busy { "…" } else { "OCR" }, ocr_resp.hovered()),
+                (alpha_rect, "透明", alpha_resp.hovered()),
             ] {
                 let fill = if hovered {
                     pal.accent
@@ -243,6 +365,30 @@ impl eframe::App for PinApp {
             if save_resp.clicked() {
                 do_save = true;
             }
+            if ocr_resp.clicked() {
+                do_ocr = true;
+            }
+            if alpha_resp.clicked() {
+                do_alpha = true;
+            }
+        }
+        if do_ocr {
+            self.start_ocr(&ctx);
+        }
+        if do_alpha {
+            self.opacity = match self.opacity {
+                x if x > 0.9 => 0.8,
+                x if x > 0.7 => 0.6,
+                x if x > 0.5 => 0.4,
+                x if x > 0.3 => 0.25,
+                _ => 1.0,
+            };
+            self.feedback = Some((
+                format!("透明度 {}%", (self.opacity * 100.0).round() as i32),
+                false,
+                Instant::now(),
+            ));
+            ctx.request_repaint();
         }
         if do_copy {
             match crate::copy_rgba_to_clipboard(&self.image) {
@@ -301,7 +447,12 @@ impl eframe::App for PinApp {
         let over_close = pointer.map(|p| close_rect.contains(p)).unwrap_or(false);
         let over_actions = hovering_image
             && pointer
-                .map(|p| copy_rect.contains(p) || save_rect.contains(p))
+                .map(|p| {
+                    copy_rect.contains(p)
+                        || save_rect.contains(p)
+                        || ocr_rect.contains(p)
+                        || alpha_rect.contains(p)
+                })
                 .unwrap_or(false);
         if drag_resp.drag_started() && !over_close && !over_actions {
             ctx.send_viewport_cmd(ViewportCommand::StartDrag);
@@ -393,6 +544,9 @@ pub fn run_pin(args: &[String]) -> i32 {
         .unwrap_or(1.0_f32)
         .max(0.25);
     let save_dir = args.get(6).cloned().unwrap_or_default();
+    let shared_dir = std::env::var("ZEPHIN_PIN_SHARED_DIR").unwrap_or_default();
+    let ocr_model = std::env::var("ZEPHIN_PIN_OCR_MODEL").unwrap_or_else(|_| "small".into());
+    let data_dir = std::env::var("ZEPHIN_DATA_DIR").unwrap_or_default();
     let img_size = egui::vec2((pw / scale).max(40.0), (ph / scale).max(40.0));
     // 窗口比图片大一圈，留出透明光晕绘制区域
     let pos = egui::pos2(px / scale - GLOW_PAD, py / scale - GLOW_PAD);
@@ -416,7 +570,15 @@ pub fn run_pin(args: &[String]) -> i32 {
         options,
         Box::new(move |cc| {
             zephin_ui::theme::apply_theme(&cc.egui_ctx, dark);
-            Ok(Box::new(PinApp::new(&cc.egui_ctx, img, img_size, save_dir)))
+            Ok(Box::new(PinApp::new(
+                &cc.egui_ctx,
+                img,
+                img_size,
+                save_dir,
+                shared_dir,
+                ocr_model,
+                data_dir,
+            )))
         }),
     ) {
         Ok(()) => 0,

@@ -3,7 +3,7 @@
   "id": "com.zephin.screenshot",
   "name": "截图",
   "description": "截图 / 录屏 / 滚动长截图：自动框选、聚焦窗口、标注、复制保存固定、MP4/GIF 录屏、自动滚动拼接。",
-  "version": "1.8.0",
+  "version": "1.9.0",
   "min_host_version": "0.1.0",
   "author": {
     "name": "Zephin",
@@ -103,6 +103,39 @@
             "default": "window_sub_element"
           },
           {
+            "type": "slider",
+            "key": "scroll_interval_ms",
+            "label": "滚动截图间隔",
+            "min": 120,
+            "max": 1000,
+            "step": 20,
+            "default": 380,
+            "suffix": "ms"
+          },
+          {
+            "type": "select",
+            "key": "ocr_model",
+            "label": "OCR 模型",
+            "options": [
+              [
+                "small",
+                "PP-OCRv6 Small（推荐，约 31 MB）"
+              ],
+              [
+                "tiny",
+                "PP-OCRv6 Tiny（约 6 MB）"
+              ]
+            ],
+            "default": "small"
+          }
+        ]
+      },
+      {
+        "id": "record",
+        "title": "录屏",
+        "icon": "screenshot",
+        "settings": [
+          {
             "type": "select",
             "key": "rec_format",
             "label": "录屏格式",
@@ -168,32 +201,58 @@
               ]
             ],
             "default": "none"
+          }
+        ]
+      },
+      {
+        "id": "history",
+        "title": "历史记录",
+        "icon": "screenshot",
+        "settings": [
+          {
+            "type": "list",
+            "key": "shot_history",
+            "label": "截图历史",
+            "command": "history_shots",
+            "empty_text": "暂无截图历史",
+            "item_actions": [
+              {
+                "id": "copy",
+                "label": "复制",
+                "command": "history_shots_action"
+              },
+              {
+                "id": "open",
+                "label": "打开",
+                "command": "history_shots_action"
+              },
+              {
+                "id": "delete",
+                "label": "删除",
+                "command": "history_shots_action",
+                "danger": true
+              }
+            ]
           },
           {
-            "type": "slider",
-            "key": "scroll_interval_ms",
-            "label": "滚动截图间隔",
-            "min": 120,
-            "max": 1000,
-            "step": 20,
-            "default": 380,
-            "suffix": "ms"
-          },
-          {
-            "type": "select",
-            "key": "ocr_model",
-            "label": "OCR 模型",
-            "options": [
-              [
-                "small",
-                "PP-OCRv6 Small（推荐，约 31 MB）"
-              ],
-              [
-                "tiny",
-                "PP-OCRv6 Tiny（约 6 MB）"
-              ]
-            ],
-            "default": "small"
+            "type": "list",
+            "key": "rec_history",
+            "label": "录屏历史",
+            "command": "history_recs",
+            "empty_text": "暂无录屏历史",
+            "item_actions": [
+              {
+                "id": "open",
+                "label": "打开",
+                "command": "history_recs_action"
+              },
+              {
+                "id": "delete",
+                "label": "删除",
+                "command": "history_recs_action",
+                "danger": true
+              }
+            ]
           }
         ]
       }

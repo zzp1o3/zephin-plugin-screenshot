@@ -22,10 +22,15 @@ pub enum Tool {
     Spotlight,
     Measure,
     Watermark,
+    Blur,
+    HighlightPen,
+    MosaicPen,
+    Laser,
+    EraserRect,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 17] = [
+    pub const ALL: [Tool; 22] = [
         Tool::Move,
         Tool::Rect,
         Tool::Ellipse,
@@ -42,6 +47,11 @@ impl Tool {
         Tool::Spotlight,
         Tool::Measure,
         Tool::Watermark,
+        Tool::Blur,
+        Tool::HighlightPen,
+        Tool::MosaicPen,
+        Tool::Laser,
+        Tool::EraserRect,
         Tool::Eraser,
     ];
 
@@ -64,6 +74,11 @@ impl Tool {
             Tool::Spotlight => "聚光",
             Tool::Measure => "测距",
             Tool::Watermark => "水印",
+            Tool::Blur => "模糊",
+            Tool::HighlightPen => "荧光笔",
+            Tool::MosaicPen => "马赛克笔",
+            Tool::Laser => "激光",
+            Tool::EraserRect => "框擦",
         }
     }
 
@@ -86,6 +101,11 @@ impl Tool {
             Tool::Spotlight => "S",
             Tool::Measure => "D",
             Tool::Watermark => "W",
+            Tool::Blur => "G",
+            Tool::HighlightPen => "Y",
+            Tool::MosaicPen => "U",
+            Tool::Laser => "J",
+            Tool::EraserRect => "X",
         }
     }
 
@@ -103,6 +123,10 @@ impl Tool {
                 | Tool::Bracket
                 | Tool::Spotlight
                 | Tool::Measure
+                | Tool::Blur
+                | Tool::HighlightPen
+                | Tool::MosaicPen
+                | Tool::EraserRect
         )
     }
 }
@@ -130,6 +154,12 @@ pub enum Shape {
     Measure { a: Pos2, b: Pos2 },
     /// 斜向重复水印
     Watermark { pos: Pos2, text: String },
+    /// 高斯模糊（区域）
+    Blur { a: Pos2, b: Pos2 },
+    /// 荧光笔（半透明粗笔画）
+    HighlightPen { points: Vec<Pos2> },
+    /// 马赛克画笔
+    MosaicPen { points: Vec<Pos2> },
 }
 
 #[derive(Debug, Clone)]
@@ -171,6 +201,8 @@ pub struct Annotation {
     pub spot_shape: u8,
     /// 元素整体透明度（0~1），对所有元素（含文字、水印、聚光等）统一生效
     pub opacity: f32,
+    /// 字体族：false 默认无衬线 / true 等宽
+    pub font_mono: bool,
 }
 
 impl Annotation {
@@ -199,6 +231,7 @@ impl Annotation {
             mosaic_block: 0.0,
             spot_shape: 0,
             opacity: 1.0,
+            font_mono: false,
         }
     }
 }
@@ -432,6 +465,7 @@ fn paint_path(painter: &egui::Painter, pts: &[Pos2], color: Color32, width: f32,
 }
 
 /// 逐行排版文字（支持斜体/下划线/删除线），返回每行 galley。
+#[allow(clippy::too_many_arguments)]
 fn layout_text_lines(
     painter: &egui::Painter,
     text: &str,
@@ -440,13 +474,19 @@ fn layout_text_lines(
     italic: bool,
     underline: bool,
     strike: bool,
+    mono: bool,
 ) -> Vec<std::sync::Arc<egui::Galley>> {
     let mut out = Vec::new();
     for line in text.split('\n') {
         let line = line.trim_end_matches('\r');
         let mut job = egui::text::LayoutJob::default();
+        let family = if mono {
+            egui::FontFamily::Monospace
+        } else {
+            egui::FontFamily::Proportional
+        };
         let fmt = egui::TextFormat {
-            font_id: FontId::proportional(font_size.max(10.0)),
+            font_id: FontId::new(font_size.max(10.0), family),
             color,
             italics: italic,
             underline: if underline { Stroke::new(1.2, color) } else { Stroke::NONE },
@@ -546,8 +586,9 @@ fn paint_text_block_ex(
     text_stroke: bool,
     rot: f32,
     pivot: Pos2,
+    mono: bool,
 ) {
-    let lines = layout_text_lines(painter, text, font_size, color, italic, underline, strike);
+    let lines = layout_text_lines(painter, text, font_size, color, italic, underline, strike, mono);
     let size = text_block_size(&lines);
     if text_bg {
         let bg = Rect::from_min_size(pos, size).expand(4.0);
@@ -605,7 +646,7 @@ fn paint_text_block(
 ) {
     paint_text_block_ex(
         painter, pos, text, font_size, color, bold, italic, underline, strike, align, text_bg,
-        text_stroke, 0.0, pos,
+        text_stroke, 0.0, pos, false,
     );
 }
 
@@ -635,12 +676,18 @@ fn bracket_points(a: Pos2, b: Pos2) -> Vec<Pos2> {
     push_quad(&mut pts, Pos2::new(l, t + h * 0.18), Pos2::new(l, mid - h * 0.12), Pos2::new(l - w * 0.25, mid), 10);
     push_quad(&mut pts, Pos2::new(l - w * 0.25, mid), Pos2::new(l, mid + h * 0.12), Pos2::new(l, bt - h * 0.18), 10);
     push_quad(&mut pts, Pos2::new(l, bt - h * 0.18), Pos2::new(l, bt), Pos2::new(rr, bt), 10);
+    // 拖动方向决定开口：从右往左拖（a.x > b.x）时镜像为左开口括号 "}"
+    if a.x > b.x {
+        for p in &mut pts {
+            p.x = l + rr - p.x;
+        }
+    }
     pts
 }
 
 /// 气泡框矩形（含尾巴预留）：pos 为左上角，文字排版决定宽高。
 fn bubble_rect(pos: Pos2, text: &str, font_size: f32, painter: &egui::Painter) -> Rect {
-    let lines = layout_text_lines(painter, text, font_size, Color32::WHITE, false, false, false);
+    let lines = layout_text_lines(painter, text, font_size, Color32::WHITE, false, false, false, false);
     let size = text_block_size(&lines);
     Rect::from_min_size(pos, egui::vec2(size.x + 18.0, size.y + 14.0 + 8.0))
 }
@@ -820,6 +867,27 @@ impl Annotation {
             Shape::Watermark { pos, .. } => {
                 Rect::from_min_size(*pos, egui::vec2(320.0, 120.0))
             }
+            Shape::Blur { a, b } => Rect::from_two_pos(*a, *b).expand(pad),
+            Shape::HighlightPen { points } | Shape::MosaicPen { points } => {
+                if points.is_empty() {
+                    Rect::NOTHING
+                } else {
+                    let mut min = Pos2::new(f32::INFINITY, f32::INFINITY);
+                    let mut max = Pos2::new(f32::NEG_INFINITY, f32::NEG_INFINITY);
+                    for p in points {
+                        min.x = min.x.min(p.x);
+                        min.y = min.y.min(p.y);
+                        max.x = max.x.max(p.x);
+                        max.y = max.y.max(p.y);
+                    }
+                    let extra = if matches!(self.shape, Shape::MosaicPen { .. }) {
+                        self.width * 2.0
+                    } else {
+                        self.width * 2.0
+                    };
+                    Rect::from_min_max(min, max).expand(pad + extra)
+                }
+            }
         }
     }
 
@@ -873,6 +941,15 @@ impl Annotation {
             Shape::Spotlight { a, b, points, .. } => {
                 *a += delta;
                 *b += delta;
+                for p in points.iter_mut() {
+                    *p += delta;
+                }
+            }
+            Shape::Blur { a, b } => {
+                *a += delta;
+                *b += delta;
+            }
+            Shape::HighlightPen { points } | Shape::MosaicPen { points } => {
                 for p in points.iter_mut() {
                     *p += delta;
                 }
@@ -937,6 +1014,15 @@ impl Annotation {
             Shape::Spotlight { a, b, points, .. } => {
                 *a = map(*a);
                 *b = map(*b);
+                for p in points.iter_mut() {
+                    *p = map(*p);
+                }
+            }
+            Shape::Blur { a, b } => {
+                *a = map(*a);
+                *b = map(*b);
+            }
+            Shape::HighlightPen { points } | Shape::MosaicPen { points } => {
                 for p in points.iter_mut() {
                     *p = map(*p);
                 }
@@ -1099,13 +1185,29 @@ impl Annotation {
             Shape::Watermark { pos: wp, .. } => {
                 Rect::from_min_size(*wp, egui::vec2(320.0, 120.0)).contains(pos)
             }
+            Shape::Blur { a, b } => Rect::from_two_pos(*a, *b).expand(2.0).contains(pos),
+            Shape::HighlightPen { points } | Shape::MosaicPen { points } => {
+                if points.len() >= 2 {
+                    near_polyline(pos, points, tol.max(self.width * 2.0))
+                } else if let Some(p) = points.first() {
+                    (pos - *p).length() <= self.width * 2.0 + tol
+                } else {
+                    false
+                }
+            }
         }
     }
 
     pub fn paint(&self, painter: &egui::Painter, base: &RgbaImage, win_rect: Rect) {
         // 统一透明度：在独立克隆的 painter 上乘透明度，所有图元（含文字/水印/聚光）一并变淡
         let mut faded = painter.clone();
-        faded.multiply_opacity(self.opacity.clamp(0.0, 1.0));
+        // 马赛克是实心像素块，不参与透明度淡出
+        let fade = if matches!(self.shape, Shape::Mosaic { .. }) {
+            1.0
+        } else {
+            self.opacity.clamp(0.0, 1.0)
+        };
+        faded.multiply_opacity(fade);
         let painter = &faded;
         let stroke = Stroke::new(self.width.max(1.0), self.color);
         let pivot = self.pivot(painter);
@@ -1252,6 +1354,7 @@ impl Annotation {
                     self.text_stroke,
                     rot,
                     pivot,
+                    self.font_mono,
                 );
             }
             Shape::Number { pos, n } => {
@@ -1270,6 +1373,7 @@ impl Annotation {
                     self.italic,
                     self.underline,
                     self.strike,
+                    self.font_mono,
                 );
                 let size = text_block_size(&lines);
                 let lum = self.color.r() as u32 + self.color.g() as u32 + self.color.b() as u32;
@@ -1343,6 +1447,7 @@ impl Annotation {
                     false,
                     rot,
                     pivot,
+                    self.font_mono,
                 );
             }
             Shape::Bracket { a, b } => {
@@ -1380,10 +1485,46 @@ impl Annotation {
                 painter.rect_filled(lrect, egui::CornerRadius::same(4), Color32::from_black_alpha(190));
                 painter.galley(lrect.min + egui::vec2(5.0, 2.0), galley, Color32::WHITE);
             }
+            Shape::Blur { a, b } => {
+                let rect = Rect::from_two_pos(*a, *b);
+                if rot.abs() < 1e-4 {
+                    paint_blur(painter, base, win_rect, rect);
+                } else {
+                    let poly: Vec<Pos2> = rect_corners(rect).iter().map(|p| rot_pt(*p, pivot, rot)).collect();
+                    let mut aabb = Rect::NOTHING;
+                    for p in &poly {
+                        aabb = aabb.union(Rect::from_pos(*p));
+                    }
+                    paint_blur(painter, base, win_rect, aabb);
+                }
+            }
+            Shape::HighlightPen { points } => {
+                if points.len() >= 2 {
+                    let pts: Vec<Pos2> = if rot.abs() < 1e-4 {
+                        points.clone()
+                    } else {
+                        points.iter().map(|p| rot_pt(*p, pivot, rot)).collect()
+                    };
+                    let w = (self.width * 3.0).max(14.0);
+                    let a = fill_alpha(92);
+                    painter.add(egui::Shape::line(pts, Stroke::new(w, a)));
+                }
+            }
+            Shape::MosaicPen { points } => {
+                if !points.is_empty() {
+                    let pts: Vec<Pos2> = if rot.abs() < 1e-4 {
+                        points.clone()
+                    } else {
+                        points.iter().map(|p| rot_pt(*p, pivot, rot)).collect()
+                    };
+                    let radius = (self.width * 2.0).max(14.0);
+                    paint_mosaic_pen(painter, base, win_rect, &pts, radius, self.mosaic_block);
+                }
+            }
             Shape::Watermark { pos, text } => {
                 // 水印平铺覆盖整个选区（由外部裁剪到选区范围），pos 作为平铺起始锚点
                 let area = win_rect;
-                let lines = layout_text_lines(painter, text, self.font_size.max(12.0), self.color.gamma_multiply(0.35), self.italic, self.underline, self.strike);
+                let lines = layout_text_lines(painter, text, self.font_size.max(12.0), self.color.gamma_multiply(0.35), self.italic, self.underline, self.strike, self.font_mono);
                 if let Some(g) = lines.first() {
                     let gw = g.size().x.max(40.0);
                     let step_x = gw + 40.0;
@@ -1558,6 +1699,108 @@ fn paint_spotlight(painter: &egui::Painter, poly: &[Pos2], area: Rect, color: Co
     let mut path: Vec<Pos2> = poly.to_vec();
     path.push(poly[0]);
     paint_path(painter, &path, color, width, 0, false);
+}
+
+/// 区域模糊：对区域内做均值平滑采样（网格块均值），呈现模糊效果。
+fn paint_blur(painter: &egui::Painter, base: &RgbaImage, win_rect: Rect, rect: Rect) {
+    let rect = rect.intersect(win_rect);
+    if rect.width() < 1.0 || rect.height() < 1.0 || win_rect.width() <= 0.0 || win_rect.height() <= 0.0 {
+        return;
+    }
+    let (iw, ih) = base.dimensions();
+    if iw == 0 || ih == 0 {
+        return;
+    }
+    let to_px = |p: Pos2| -> (u32, u32) {
+        let nx = ((p.x - win_rect.min.x) / win_rect.width()).clamp(0.0, 0.9999);
+        let ny = ((p.y - win_rect.min.y) / win_rect.height()).clamp(0.0, 0.9999);
+        (
+            ((nx * iw as f32) as u32).min(iw - 1),
+            ((ny * ih as f32) as u32).min(ih - 1),
+        )
+    };
+    let cell = 10.0_f32;
+    let mut y = rect.top();
+    while y < rect.bottom() {
+        let mut x = rect.left();
+        while x < rect.right() {
+            let cell_rect = Rect::from_min_max(
+                Pos2::new(x, y),
+                Pos2::new((x + cell).min(rect.right()), (y + cell).min(rect.bottom())),
+            );
+            // 3x3 邻域平均
+            let mut sum = [0u32; 3];
+            let mut cnt = 0u32;
+            for oy in [-1.0_f32, 0.0, 1.0] {
+                for ox in [-1.0_f32, 0.0, 1.0] {
+                    let c = cell_rect.center() + egui::vec2(ox * cell, oy * cell);
+                    let (px, py) = to_px(c);
+                    let p = base.get_pixel(px, py);
+                    sum[0] += p[0] as u32;
+                    sum[1] += p[1] as u32;
+                    sum[2] += p[2] as u32;
+                    cnt += 1;
+                }
+            }
+            let color = Color32::from_rgb((sum[0] / cnt) as u8, (sum[1] / cnt) as u8, (sum[2] / cnt) as u8);
+            painter.rect_filled(cell_rect, egui::CornerRadius::ZERO, color);
+            x += cell;
+        }
+        y += cell;
+    }
+}
+
+/// 马赛克画笔：沿路径按块采样并铺马赛克块。
+fn paint_mosaic_pen(
+    painter: &egui::Painter,
+    base: &RgbaImage,
+    win_rect: Rect,
+    points: &[Pos2],
+    radius: f32,
+    block_cfg: f32,
+) {
+    if points.is_empty() || win_rect.width() <= 0.0 || win_rect.height() <= 0.0 {
+        return;
+    }
+    let (iw, ih) = base.dimensions();
+    if iw == 0 || ih == 0 {
+        return;
+    }
+    let block = if block_cfg > 0.5 { block_cfg } else { 12.0 };
+    let to_px = |p: Pos2| -> (u32, u32) {
+        let nx = ((p.x - win_rect.min.x) / win_rect.width()).clamp(0.0, 0.9999);
+        let ny = ((p.y - win_rect.min.y) / win_rect.height()).clamp(0.0, 0.9999);
+        (
+            ((nx * iw as f32) as u32).min(iw - 1),
+            ((ny * ih as f32) as u32).min(ih - 1),
+        )
+    };
+    let mut drawn: std::collections::HashSet<(i32, i32)> = std::collections::HashSet::new();
+    for p in points {
+        let gx0 = ((p.x - radius) / block).floor() as i32;
+        let gy0 = ((p.y - radius) / block).floor() as i32;
+        let gx1 = ((p.x + radius) / block).ceil() as i32;
+        let gy1 = ((p.y + radius) / block).ceil() as i32;
+        for gy in gy0..=gy1 {
+            for gx in gx0..=gx1 {
+                let center = Pos2::new((gx as f32 + 0.5) * block, (gy as f32 + 0.5) * block);
+                if (center - *p).length() > radius {
+                    continue;
+                }
+                if !drawn.insert((gx, gy)) {
+                    continue;
+                }
+                let (px, py) = to_px(center);
+                let src = base.get_pixel(px, py);
+                let color = Color32::from_rgba_unmultiplied(src[0], src[1], src[2], 255);
+                let cell = Rect::from_min_size(
+                    Pos2::new(gx as f32 * block, gy as f32 * block),
+                    egui::vec2(block, block),
+                );
+                painter.rect_filled(cell, egui::CornerRadius::ZERO, color);
+            }
+        }
+    }
 }
 
 /// 马赛克：按逻辑网格采样原图像素并铺色块（预览与导出截图一致）。

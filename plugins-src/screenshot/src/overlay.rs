@@ -502,6 +502,66 @@ struct SmartCand {
     label: String,
 }
 
+#[derive(Clone)]
+struct StyleSnapshot {
+    color: Color32,
+    width: f32,
+    font_size: f32,
+    dash: u8,
+    filled: bool,
+    arrow_kind: u8,
+    radius: f32,
+    mosaic_block: f32,
+    font_bold: bool,
+    font_italic: bool,
+    font_underline: bool,
+    font_strike: bool,
+    font_align: u8,
+    font_mono: bool,
+    text_bg: bool,
+    text_stroke: bool,
+    opacity: f32,
+}
+
+impl StyleSnapshot {
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "color": [self.color.r(), self.color.g(), self.color.b(), self.color.a()],
+            "width": self.width, "font_size": self.font_size, "dash": self.dash,
+            "filled": self.filled, "arrow_kind": self.arrow_kind,
+            "radius": self.radius, "mosaic_block": self.mosaic_block,
+            "font_bold": self.font_bold, "font_italic": self.font_italic,
+            "font_underline": self.font_underline, "font_strike": self.font_strike,
+            "font_align": self.font_align, "font_mono": self.font_mono,
+            "text_bg": self.text_bg, "text_stroke": self.text_stroke,
+            "opacity": self.opacity,
+        })
+    }
+    fn from_json(v: &serde_json::Value) -> Self {
+        let c = v.get("color").and_then(|a| a.as_array());
+        let get_u8 = |i: usize, d: u8| c.and_then(|a| a.get(i)).and_then(|x| x.as_u64()).map(|x| x as u8).unwrap_or(d);
+        Self {
+            color: Color32::from_rgba_unmultiplied(get_u8(0, 245), get_u8(1, 34), get_u8(2, 45), get_u8(3, 255)),
+            width: v.get("width").and_then(|x| x.as_f64()).unwrap_or(4.0) as f32,
+            font_size: v.get("font_size").and_then(|x| x.as_f64()).unwrap_or(22.0) as f32,
+            dash: v.get("dash").and_then(|x| x.as_u64()).unwrap_or(0) as u8,
+            filled: v.get("filled").and_then(|x| x.as_bool()).unwrap_or(false),
+            arrow_kind: v.get("arrow_kind").and_then(|x| x.as_u64()).unwrap_or(0) as u8,
+            radius: v.get("radius").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+            mosaic_block: v.get("mosaic_block").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+            font_bold: v.get("font_bold").and_then(|x| x.as_bool()).unwrap_or(false),
+            font_italic: v.get("font_italic").and_then(|x| x.as_bool()).unwrap_or(false),
+            font_underline: v.get("font_underline").and_then(|x| x.as_bool()).unwrap_or(false),
+            font_strike: v.get("font_strike").and_then(|x| x.as_bool()).unwrap_or(false),
+            font_align: v.get("font_align").and_then(|x| x.as_u64()).unwrap_or(0) as u8,
+            font_mono: v.get("font_mono").and_then(|x| x.as_bool()).unwrap_or(false),
+            text_bg: v.get("text_bg").and_then(|x| x.as_bool()).unwrap_or(false),
+            text_stroke: v.get("text_stroke").and_then(|x| x.as_bool()).unwrap_or(false),
+            opacity: v.get("opacity").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+        }
+    }
+}
+
 struct ShotApp {
     img: RgbaImage,
     tex: egui::TextureHandle,
@@ -547,6 +607,12 @@ struct ShotApp {
     arrow_kind: u8,
     /// 当前符号种类（0 勾 / 1 叉 / 2 问号 / 3 叹号 / 4 星 / 5 箭头）
     symbol_kind: u8,
+    /// 默认字体族：false 默认 / true 等宽
+    font_mono: bool,
+    /// 每个工具上次使用的默认样式
+    tool_styles: Vec<(Tool, StyleSnapshot)>,
+    /// 样式预设（名称, 样式）
+    style_presets: Vec<(String, StyleSnapshot)>,
     /// 文字样式默认值
     font_bold: bool,
     font_italic: bool,
@@ -583,6 +649,8 @@ struct ShotApp {
     ann_marquee: Option<(Pos2, Pos2)>,
     /// 内部元素剪贴板
     ann_clipboard: Vec<Annotation>,
+    /// 激光笔轨迹（仅交互预览，不参与导出）：(位置, 时间)
+    laser: Vec<(Pos2, Instant)>,
     /// 新绘制元素的默认透明度
     opacity: f32,
     /// 透明度滑杆是否已在本次拖动中压入撤销点
@@ -602,6 +670,8 @@ struct ShotApp {
     edit_rect: Rect,
     next_number: u32,
     toolbar_rect: Rect,
+    /// 上一帧工具栏实际高度（用于把工具栏紧贴选区上下边摆放）
+    toolbar_height: f32,
     toast: Option<Toast>,
     pending_export: Option<ExportKind>,
     export_started: Option<Instant>,
@@ -647,7 +717,7 @@ impl ShotApp {
         } else {
             None
         };
-        Self {
+        let mut app = Self {
             img: image,
             tex,
             origin,
@@ -686,6 +756,9 @@ impl ShotApp {
             filled: false,
             arrow_kind: 0,
             symbol_kind: 0,
+            font_mono: false,
+            tool_styles: Vec::new(),
+            style_presets: Vec::new(),
             font_bold: false,
             font_italic: false,
             font_underline: false,
@@ -710,6 +783,7 @@ impl ShotApp {
             group_drag: None,
             ann_marquee: None,
             ann_clipboard: Vec::new(),
+            laser: Vec::new(),
             opacity: 1.0,
             opacity_edit_active: false,
             ann_drag: None,
@@ -723,6 +797,7 @@ impl ShotApp {
             edit_rect: Rect::NOTHING,
             next_number: 1,
             toolbar_rect: Rect::NOTHING,
+            toolbar_height: TOOLBAR_H_EST,
             toast: None,
             pending_export: None,
             export_started: None,
@@ -734,6 +809,118 @@ impl ShotApp {
             hwnd_cache: 0,
             focus_until: None,
             measure_ctx: None,
+        };
+        app.load_style_presets();
+        app
+    }
+
+    fn style_presets_path(&self) -> Option<std::path::PathBuf> {
+        let dir = self.cfg.data_dir.trim();
+        if dir.is_empty() {
+            return None;
+        }
+        Some(std::path::PathBuf::from(dir).join("style_presets.json"))
+    }
+
+    fn load_style_presets(&mut self) {
+        let Some(path) = self.style_presets_path() else { return; };
+        let Ok(text) = std::fs::read_to_string(path) else { return; };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return; };
+        let Some(arr) = v.as_array() else { return; };
+        self.style_presets = arr
+            .iter()
+            .filter_map(|item| {
+                let name = item.get("name").and_then(|n| n.as_str()).unwrap_or("样式").to_string();
+                let snap = item.get("style")?;
+                Some((name, StyleSnapshot::from_json(snap)))
+            })
+            .collect();
+    }
+
+    fn save_style_presets(&self) {
+        let Some(path) = self.style_presets_path() else { return; };
+        let arr: Vec<serde_json::Value> = self
+            .style_presets
+            .iter()
+            .map(|(name, snap)| serde_json::json!({ "name": name, "style": snap.to_json() }))
+            .collect();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, serde_json::Value::Array(arr).to_string());
+    }
+
+    fn snapshot_style(&self) -> StyleSnapshot {
+        StyleSnapshot {
+            color: self.color,
+            width: self.width,
+            font_size: self.font_size,
+            dash: self.dash_style,
+            filled: self.filled,
+            arrow_kind: self.arrow_kind,
+            radius: self.radius,
+            mosaic_block: self.mosaic_block,
+            font_bold: self.font_bold,
+            font_italic: self.font_italic,
+            font_underline: self.font_underline,
+            font_strike: self.font_strike,
+            font_align: self.font_align,
+            font_mono: self.font_mono,
+            text_bg: self.text_bg,
+            text_stroke: self.text_stroke,
+            opacity: self.opacity,
+        }
+    }
+
+    fn apply_style_snapshot(&mut self, s: &StyleSnapshot) {
+        self.color = s.color;
+        self.width = s.width;
+        self.font_size = s.font_size;
+        self.dash_style = s.dash;
+        self.filled = s.filled;
+        self.arrow_kind = s.arrow_kind;
+        self.radius = s.radius;
+        self.mosaic_block = s.mosaic_block;
+        self.font_bold = s.font_bold;
+        self.font_italic = s.font_italic;
+        self.font_underline = s.font_underline;
+        self.font_strike = s.font_strike;
+        self.font_align = s.font_align;
+        self.font_mono = s.font_mono;
+        self.text_bg = s.text_bg;
+        self.text_stroke = s.text_stroke;
+        self.opacity = s.opacity;
+    }
+
+    fn apply_snapshot_to_selected(&mut self, s: &StyleSnapshot) {
+        let ids = self.selected_indices();
+        if ids.is_empty() {
+            self.apply_style_snapshot(s);
+            return;
+        }
+        self.push_undo();
+        for idx in ids {
+            if let Some(ann) = self.annotations.get_mut(idx) {
+                ann.color = s.color;
+                ann.width = s.width;
+                ann.font_size = s.font_size;
+                ann.dash = s.dash;
+                ann.filled = s.filled;
+                ann.arrow_kind = s.arrow_kind;
+                ann.radius = s.radius;
+                ann.mosaic_block = s.mosaic_block;
+                ann.bold = s.font_bold;
+                ann.italic = s.font_italic;
+                ann.underline = s.font_underline;
+                ann.strike = s.font_strike;
+                ann.align = s.font_align;
+                ann.font_mono = s.font_mono;
+                ann.text_bg = s.text_bg;
+                ann.text_stroke = s.text_stroke;
+                if !matches!(ann.shape, Shape::Mosaic { .. }) {
+                    ann.opacity = s.opacity;
+                }
+            }
         }
     }
 
@@ -779,7 +966,22 @@ impl ShotApp {
             self.ann_marquee = None;
             self.ann_drag = None;
         }
-        self.tool = tool;
+        if self.tool != tool {
+            // 记住每个工具上次的样式，切回时自动恢复
+            let old = self.tool;
+            let snap = self.snapshot_style();
+            if let Some(entry) = self.tool_styles.iter_mut().find(|(t, _)| *t == old) {
+                entry.1 = snap;
+            } else {
+                self.tool_styles.push((old, snap));
+            }
+            self.tool = tool;
+            if let Some((_, snap)) = self.tool_styles.iter().find(|(t, _)| *t == tool).cloned() {
+                self.apply_style_snapshot(&snap);
+            }
+        } else {
+            self.tool = tool;
+        }
     }
 
     fn apply_selection(&mut self, rect: Rect) {
@@ -940,6 +1142,9 @@ impl ShotApp {
             Tool::Bracket => Shape::Bracket { a, b },
             Tool::Spotlight => Shape::Spotlight { a, b, kind: self.spotlight_kind, points: d.points.clone() },
             Tool::Measure => Shape::Measure { a, b },
+            Tool::Blur => Shape::Blur { a, b },
+            Tool::HighlightPen => Shape::HighlightPen { points: d.points.clone() },
+            Tool::MosaicPen => Shape::MosaicPen { points: d.points.clone() },
             _ => return None,
         };
         Some(Annotation {
@@ -965,6 +1170,7 @@ impl ShotApp {
             mosaic_block: self.mosaic_block,
             spot_shape: self.spotlight_kind,
             opacity: self.opacity,
+            font_mono: self.font_mono,
         })
     }
 
@@ -972,8 +1178,30 @@ impl ShotApp {
         let Some(d) = self.drawing.take() else {
             return;
         };
+        if self.tool == Tool::EraserRect {
+            let rect = Rect::from_two_pos(d.start, d.current);
+            if rect.width() > 3.0 || rect.height() > 3.0 {
+                let painter = self.measure_painter();
+                let ids: Vec<usize> = self
+                    .annotations
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, ann)| ann.bounds(&painter).intersects(rect))
+                    .map(|(i, _)| i)
+                    .collect();
+                if !ids.is_empty() {
+                    self.push_undo();
+                    for i in ids.into_iter().rev() {
+                        self.annotations.remove(i);
+                    }
+                    self.selected_ann = None;
+                    self.multi_sel.clear();
+                }
+            }
+            return;
+        }
         let valid = match self.tool {
-            Tool::Pen => d.points.len() >= 2,
+            Tool::Pen | Tool::HighlightPen | Tool::MosaicPen => d.points.len() >= 2,
             Tool::Spotlight if self.spotlight_kind == 3 => d.points.len() >= 3,
             _ => (d.current - d.start).length() >= 2.5,
         };
@@ -2029,6 +2257,7 @@ impl ShotApp {
             .arg(format!("{:.3}", self.view_scale.max(0.1)))
             .arg(if self.cfg.record_mouse { "1" } else { "0" })
             .arg(&self.cfg.record_audio)
+            .env("ZEPHIN_DATA_DIR", &self.cfg.data_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit());
@@ -2082,6 +2311,9 @@ impl ShotApp {
             .arg(ph.to_string())
             .arg(format!("{scale}"))
             .arg(&self.cfg.save_dir)
+            .env("ZEPHIN_PIN_SHARED_DIR", &self.cfg.shared_dir)
+            .env("ZEPHIN_PIN_OCR_MODEL", &self.cfg.ocr_model)
+            .env("ZEPHIN_DATA_DIR", &self.cfg.data_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit());
@@ -2344,6 +2576,16 @@ impl ShotApp {
                 Some(Tool::Measure)
             } else if pressed(egui::Key::W) {
                 Some(Tool::Watermark)
+            } else if pressed(egui::Key::G) {
+                Some(Tool::Blur)
+            } else if pressed(egui::Key::Y) {
+                Some(Tool::HighlightPen)
+            } else if pressed(egui::Key::U) {
+                Some(Tool::MosaicPen)
+            } else if pressed(egui::Key::J) {
+                Some(Tool::Laser)
+            } else if pressed(egui::Key::X) {
+                Some(Tool::EraserRect)
             } else {
                 None
             };
@@ -2402,6 +2644,23 @@ impl ShotApp {
             )
         });
         let over_toolbar = pos.map(|p| self.toolbar_rect.contains(p)).unwrap_or(false);
+
+        // 激光笔：按下拖动时记录轨迹点（自动淡出，不参与导出）
+        if self.tool == Tool::Laser && down && !over_toolbar {
+            if let (Some(p), Some(sel)) = (pos, self.selection) {
+                if sel.contains(p) {
+                    let add = self
+                        .laser
+                        .last()
+                        .map(|(lp, _)| (*lp - p).length() >= 1.5)
+                        .unwrap_or(true);
+                    if add {
+                        self.laser.push((p, Instant::now()));
+                    }
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
 
         // 悬停窗口识别 + 智能自动框选（UIA 缓存命中路径：最深元素 → 父级 → 窗口）
         if self.selection.is_none() && self.sel_drag.is_none() {
@@ -2859,6 +3118,7 @@ impl ShotApp {
                                 let painter = ui.painter().clone();
                                 self.erase_at(p, &painter);
                             }
+                            Tool::Laser => {}
                             Tool::Move => {}
                             tool if tool.is_draggable() => {
                                 let cp = self.clamp_to_selection(p, sel);
@@ -2907,11 +3167,10 @@ impl ShotApp {
                 if let Some((origs, start)) = self.group_drag.clone() {
                     let total = p - start;
                     let painter = ui.painter().clone();
+                    // 用未平移的原始包围框求并集，再对「总位移」做一次边界夹取，避免重复叠加导致反向跳
                     let mut union = Rect::NOTHING;
                     for (_, ann) in &origs {
-                        let mut a = ann.clone();
-                        a.translate(total);
-                        union = union.union(a.bounds(&painter));
+                        union = union.union(ann.bounds(&painter));
                     }
                     let mut d = total;
                     if let Some(sel) = self.selection {
@@ -3150,8 +3409,10 @@ impl ShotApp {
                         let cp = self.clamp_to_selection(p, sel);
                         if let Some(d) = &mut self.drawing {
                             d.current = cp;
-                            if self.tool == Tool::Pen
-                                || (self.tool == Tool::Spotlight && self.spotlight_kind == 3)
+                            if matches!(
+                                self.tool,
+                                Tool::Pen | Tool::HighlightPen | Tool::MosaicPen
+                            ) || (self.tool == Tool::Spotlight && self.spotlight_kind == 3)
                             {
                                 let last = d.points.last().copied().unwrap_or(cp);
                                 if (cp - last).length() >= 1.5 {
@@ -3248,6 +3509,9 @@ impl ShotApp {
             return;
         };
         let cropped = crop_screenshot_regions(&shot, screen, sel, &self.region_ops);
+        if kind != ExportKind::Ocr {
+            record_shot_history(&self.cfg, &cropped);
+        }
         self.pending_export = None;
         self.export_started = None;
         self.shot_result = None;
@@ -3417,10 +3681,11 @@ impl ShotApp {
             (screen.right() - TOOLBAR_W - 8.0).max(screen.left() + 8.0),
         );
         let below = sel.bottom() + 12.0;
-        let y = if below + TOOLBAR_H_EST <= screen.bottom() - 8.0 {
+        let bar_h = self.toolbar_height.max(40.0);
+        let y = if below + bar_h <= screen.bottom() - 8.0 {
             below
         } else {
-            (sel.top() - 12.0 - TOOLBAR_H_EST).max(screen.top() + 8.0)
+            (sel.top() - 12.0 - bar_h).max(screen.top() + 8.0)
         };
         let mut clicked_tool: Option<Tool> = None;
         let mut clicked_color: Option<Color32> = None;
@@ -3468,10 +3733,12 @@ impl ShotApp {
                     | Shape::Line { .. }
                     | Shape::Pen { .. }
                     | Shape::Mosaic { .. }
+                    | Shape::MosaicPen { .. }
                     | Shape::Spotlight { .. }
             )
         } else {
-            active_is_stroke || active_tool == Tool::Mosaic || active_tool == Tool::Spotlight
+            active_is_stroke
+                || matches!(active_tool, Tool::Mosaic | Tool::MosaicPen | Tool::Spotlight)
         };
         let show_dash = if let Some(a) = selected_ann {
             matches!(
@@ -3534,9 +3801,9 @@ impl ShotApp {
         let mut do_dup_sel = false;
         let mut do_del_sel = false;
         let show_mosaic = match selected_ann.map(|a| &a.shape) {
-            Some(Shape::Mosaic { .. }) => true,
+            Some(Shape::Mosaic { .. } | Shape::MosaicPen { .. }) => true,
             Some(_) => false,
-            None => active_tool == Tool::Mosaic,
+            None => matches!(active_tool, Tool::Mosaic | Tool::MosaicPen),
         };
         let show_radius = match selected_ann.map(|a| &a.shape) {
             Some(Shape::Rect { .. }) => true,
@@ -3549,7 +3816,7 @@ impl ShotApp {
             .unwrap_or(self.radius);
         let orig_radius = radius_val;
         let mut mosaic_val = selected_ann
-            .filter(|a| matches!(a.shape, Shape::Mosaic { .. }))
+            .filter(|a| matches!(a.shape, Shape::Mosaic { .. } | Shape::MosaicPen { .. }))
             .map(|a| a.mosaic_block)
             .unwrap_or(self.mosaic_block);
         let orig_mosaic = mosaic_val;
@@ -3576,6 +3843,10 @@ impl ShotApp {
         let mut stroke_val = selected_ann.map(|a| a.text_stroke).unwrap_or(self.text_stroke);
         let (orig_bold, orig_italic, orig_underline, orig_strike, orig_align, orig_bg, orig_stroke) =
             (bold_val, italic_val, underline_val, strike_val, align_val, bg_val, stroke_val);
+        let mut mono_val = selected_ann.map(|a| a.font_mono).unwrap_or(self.font_mono);
+        let orig_mono = mono_val;
+        let mut do_save_preset = false;
+        let mut clicked_preset: Option<usize> = None;
 
         let area = egui::Area::new(egui::Id::unique("zephin_shot_toolbar"))
             .order(egui::Order::Foreground)
@@ -3847,6 +4118,12 @@ impl ShotApp {
                                     }
                                     ui.add_space(4.0);
                                 }
+                                ui.label(egui::RichText::new("字体").small().color(pal.muted));
+                                let b = if !mono_val { SoftButton::primary("默认") } else { SoftButton::new("默认") };
+                                if ui.add(b.small().min_size(egui::vec2(42.0, 24.0))).clicked() { mono_val = false; }
+                                let b = if mono_val { SoftButton::primary("等宽") } else { SoftButton::new("等宽") };
+                                if ui.add(b.small().min_size(egui::vec2(42.0, 24.0))).clicked() { mono_val = true; }
+                                ui.add_space(4.0);
                                 let b = if bold_val { SoftButton::primary("B") } else { SoftButton::new("B") };
                                 if ui.add(b.small().min_size(egui::vec2(30.0, 24.0))).clicked() { bold_val = !bold_val; }
                                 let b = if italic_val { SoftButton::primary("I") } else { SoftButton::new("I") };
@@ -3883,22 +4160,54 @@ impl ShotApp {
                                 }
                             });
                         }
+                        if show_style_row || show_text_row || has_sel {
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                ui.label(egui::RichText::new("样式预设").small().color(pal.muted));
+                                if ui
+                                    .add(SoftButton::new("存当前样式").small().min_size(egui::vec2(78.0, 24.0)))
+                                    .on_hover_text("把当前颜色/线宽/字体等样式保存为预设")
+                                    .clicked()
+                                {
+                                    do_save_preset = true;
+                                }
+                                let presets = self.style_presets.clone();
+                                for (i, (name, _)) in presets.iter().enumerate() {
+                                    if ui
+                                        .add(SoftButton::new(name).small().min_size(egui::vec2(58.0, 24.0)))
+                                        .on_hover_text("点击应用到选中元素（未选中则作为后续默认样式）")
+                                        .clicked()
+                                    {
+                                        clicked_preset = Some(i);
+                                    }
+                                }
+                            });
+                        }
                         if has_sel {
                             ui.add_space(4.0);
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing.x = 5.0;
                                 ui.spacing_mut().item_spacing.y = 4.0;
-                                ui.label(egui::RichText::new("透明度").small().color(pal.muted));
-                                tilt_slider(
-                                    ui,
-                                    "zephin_ann_opacity",
-                                    &mut opacity_val,
-                                    10.0..=100.0,
-                                    5.0,
-                                    110.0,
-                                    "%",
-                                );
-                                ui.add_space(4.0);
+                                let has_fadeable = sel_ids.iter().any(|i| {
+                                    self.annotations
+                                        .get(*i)
+                                        .is_some_and(|a| !matches!(a.shape, Shape::Mosaic { .. }))
+                                });
+                                if has_fadeable {
+                                    ui.label(egui::RichText::new("透明度").small().color(pal.muted));
+                                    tilt_slider(
+                                        ui,
+                                        "zephin_ann_opacity",
+                                        &mut opacity_val,
+                                        10.0..=100.0,
+                                        5.0,
+                                        110.0,
+                                        "%",
+                                    );
+                                    ui.add_space(4.0);
+                                }
                                 ui.label(egui::RichText::new("层级").small().color(pal.muted));
                                 for (label, val) in [("上移", 0u8), ("下移", 1), ("置顶", 2), ("置底", 3)] {
                                     if ui.add(SoftButton::new(label).small().min_size(egui::vec2(42.0, 24.0))).clicked() {
@@ -3941,6 +4250,7 @@ impl ShotApp {
                     });
             });
         self.toolbar_rect = area.response.rect;
+        self.toolbar_height = area.response.rect.height();
         if has_sel && (opacity_val - orig_opacity).abs() > 0.01 {
             let op = (opacity_val / 100.0).clamp(0.05, 1.0);
             if !self.opacity_edit_active {
@@ -3948,7 +4258,9 @@ impl ShotApp {
                 self.opacity_edit_active = true;
             }
             for idx in &sel_ids {
-                if *idx < self.annotations.len() {
+                if *idx < self.annotations.len()
+                    && !matches!(self.annotations[*idx].shape, Shape::Mosaic { .. })
+                {
                     self.annotations[*idx].opacity = op;
                 }
             }
@@ -4129,6 +4441,34 @@ impl ShotApp {
             self.font_align = align_val;
             self.text_bg = bg_val;
             self.text_stroke = stroke_val;
+        }
+        if mono_val != orig_mono {
+            let ids = self.selected_indices();
+            if !ids.is_empty() {
+                self.push_undo();
+                for idx in ids {
+                    if idx < self.annotations.len() {
+                        self.annotations[idx].font_mono = mono_val;
+                    }
+                }
+            }
+            self.font_mono = mono_val;
+        }
+        if do_save_preset {
+            let snap = self.snapshot_style();
+            let name = format!("样式{}", self.style_presets.len() + 1);
+            if self.style_presets.len() >= 8 {
+                self.style_presets.remove(0);
+            }
+            self.style_presets.push((name, snap));
+            self.save_style_presets();
+            self.show_toast("已保存样式预设", false);
+        }
+        if let Some(i) = clicked_preset {
+            if let Some((_, snap)) = self.style_presets.get(i).cloned() {
+                self.apply_snapshot_to_selected(&snap);
+                self.show_toast("已应用样式预设", false);
+            }
         }
         if let Some(tool) = clicked_tool {
             self.set_tool(tool);
@@ -4470,6 +4810,13 @@ impl eframe::App for ShotApp {
             ctx.send_viewport_cmd(ViewportCommand::Focus);
         }
 
+        if !self.laser.is_empty() {
+            let now = Instant::now();
+            self.laser.retain(|(_, t)| now.duration_since(*t).as_secs_f32() < 0.9);
+            if !self.laser.is_empty() {
+                ctx.request_repaint_after(Duration::from_millis(30));
+            }
+        }
         self.poll_export(&ctx, screen);
         self.poll_ocr(&ctx);
         self.handle_keys(&ctx, screen);
@@ -4649,12 +4996,30 @@ impl eframe::App for ShotApp {
                     dashed_rect_stroke(&painter, r, PREVIEW_DASH_COLOR, 1.8, 7.0, 5.0);
                 }
             }
+            // 激光笔轨迹：仅预览，按时间淡出
+            if !self.frozen && !self.laser.is_empty() {
+                let now = Instant::now();
+                let pts: Vec<(Pos2, f32)> = self
+                    .laser
+                    .iter()
+                    .filter(|(_, t)| now.duration_since(*t).as_secs_f32() < 0.9)
+                    .map(|(p, t)| (*p, 1.0 - now.duration_since(*t).as_secs_f32() / 0.9))
+                    .collect();
+                for w in pts.windows(2) {
+                    let a = (w[0].1.min(w[1].1) * 230.0).clamp(0.0, 230.0) as u8;
+                    let col = Color32::from_rgba_unmultiplied(255, 45, 45, a);
+                    painter.line_segment([w[0].0, w[1].0], Stroke::new(6.0, col));
+                    painter.circle_filled(w[1].0, 4.0, col);
+                }
+            }
             if let Some(d) = &self.drawing {
                 if let Some(ann) = self.preview_annotation(d) {
                     ann.paint(&clip, &self.img, screen);
                 }
-                // 马赛克框选时用蓝色虚线框标出当前框选区域（预警式临时框）
-                if self.tool == Tool::Mosaic && self.mode != OverlayMode::Record {
+                // 马赛克 / 框擦 / 模糊 框选时用蓝色虚线框标出当前框选区域（预警式临时框）
+                if matches!(self.tool, Tool::Mosaic | Tool::EraserRect | Tool::Blur)
+                    && self.mode != OverlayMode::Record
+                {
                     let rect = Rect::from_two_pos(d.start, d.current).intersect(sel);
                     if rect.width() > 1.0 && rect.height() > 1.0 {
                         dashed_rect_stroke(&painter, rect, PREVIEW_DASH_COLOR, 2.0, 8.0, 6.0);
@@ -5132,6 +5497,46 @@ fn crop_screenshot(shot: &egui::ColorImage, screen: Rect, sel: Rect) -> RgbaImag
     out
 }
 
+
+/// 记录截图历史：图片副本存到 `<data_dir>/history/shots/`，元数据追加到 `shots.json`。
+fn record_shot_history(cfg: &ShotConfig, img: &RgbaImage) {
+    let dir = cfg.data_dir.trim();
+    if dir.is_empty() {
+        return;
+    }
+    let base = std::path::PathBuf::from(dir).join("history");
+    let shots_dir = base.join("shots");
+    if std::fs::create_dir_all(&shots_dir).is_err() {
+        return;
+    }
+    let now = chrono::Local::now();
+    let id = now.format("%Y%m%d%H%M%S%3f").to_string();
+    let file = shots_dir.join(format!("shot_{id}.png"));
+    if img.save_with_format(&file, image::ImageFormat::Png).is_err() {
+        return;
+    }
+    let meta = base.join("shots.json");
+    let mut arr: Vec<serde_json::Value> = std::fs::read_to_string(&meta)
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default();
+    arr.insert(
+        0,
+        serde_json::json!({
+            "id": id,
+            "path": file.display().to_string(),
+            "title": format!("截图_{}", now.format("%Y%m%d_%H%M%S")),
+            "time": now.format("%Y-%m-%d %H:%M:%S").to_string(),
+            "w": img.width(),
+            "h": img.height(),
+        }),
+    );
+    arr.truncate(80);
+    if let Ok(text) = serde_json::to_string(&arr) {
+        let _ = std::fs::write(meta, text);
+    }
+}
 
 /// 多区域导出：按选区包围盒裁剪，并按 加选/减选 区域生成 alpha 遮罩（区域外透明）。
 fn crop_screenshot_regions(

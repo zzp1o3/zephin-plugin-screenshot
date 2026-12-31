@@ -805,6 +805,7 @@ struct RecApp {
     hotkey_armed: bool,
     close_at: Option<Instant>,
     saved_path: Option<String>,
+    history_logged: bool,
     border_rect: (f32, f32, f32, f32),
     border_hwnd: isize,
     /// 区域录制时的物理选区 (x, y, w, h)，用于按当前显示器 DPI 重算边框。
@@ -1090,6 +1091,10 @@ impl eframe::App for RecApp {
             }
             RecState::Done { path } => {
                 self.saved_path = Some(path.clone());
+                if !self.history_logged {
+                    self.history_logged = true;
+                    record_rec_history(path);
+                }
                 let name = PathBuf::from(path)
                     .file_name()
                     .map(|s| s.to_string_lossy().to_string())
@@ -1314,6 +1319,7 @@ pub fn run_record(args: &[String]) -> i32 {
         hotkey_armed: false,
         close_at: None,
         saved_path: None,
+        history_logged: false,
         border_rect: (border_x, border_y, border_w, border_h),
         border_hwnd: window_hwnd,
         region_phys: (sx, sy, sw, sh),
@@ -1340,5 +1346,45 @@ pub fn run_record(args: &[String]) -> i32 {
             eprintln!("Zephin 录屏窗口启动失败: {err}");
             1
         }
+    }
+}
+
+
+/// 把录屏文件追加到历史记录 `<data_dir>/history/recs.json`。
+fn record_rec_history(path: &str) {
+    let Ok(dir) = std::env::var("ZEPHIN_DATA_DIR") else {
+        return;
+    };
+    let dir = dir.trim();
+    if dir.is_empty() {
+        return;
+    }
+    let base = std::path::Path::new(dir).join("history");
+    if std::fs::create_dir_all(&base).is_err() {
+        return;
+    }
+    let meta = base.join("recs.json");
+    let mut arr: Vec<serde_json::Value> = std::fs::read_to_string(&meta)
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default();
+    let now = chrono::Local::now();
+    let name = PathBuf::from(path)
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "录屏".to_string());
+    arr.insert(
+        0,
+        serde_json::json!({
+            "id": now.format("%Y%m%d%H%M%S%3f").to_string(),
+            "path": path,
+            "title": name,
+            "time": now.format("%Y-%m-%d %H:%M:%S").to_string(),
+        }),
+    );
+    arr.truncate(80);
+    if let Ok(text) = serde_json::to_string(&arr) {
+        let _ = std::fs::write(meta, text);
     }
 }

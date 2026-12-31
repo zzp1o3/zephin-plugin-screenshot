@@ -554,7 +554,7 @@ impl Runner {
         })
     }
 
-    fn invoke(&mut self, command: &str) -> Value {
+    fn invoke(&mut self, command: &str, args: &Value) -> Value {
         match command {
             "capture" => match self.spawn_overlay("region") {
                 Ok(message) => json!({ "ok": true, "message": message }),
@@ -580,9 +580,125 @@ impl Runner {
                 Ok(message) => json!({ "ok": true, "message": message }),
                 Err(err) => json!({ "ok": false, "message": err }),
             },
+            "history_shots" => history_list(&self.settings, true),
+            "history_recs" => history_list(&self.settings, false),
+            "history_shots_action" => history_action(&self.settings, true, args),
+            "history_recs_action" => history_action(&self.settings, false, args),
             "selftest" => selftest_json(&self.settings),
             other => json!({ "ok": false, "message": format!("未知命令: {other}") }),
         }
+    }
+}
+
+fn history_meta_path(settings: &Settings, shots: bool) -> PathBuf {
+    settings
+        .data_dir
+        .join("history")
+        .join(if shots { "shots.json" } else { "recs.json" })
+}
+
+fn history_read(settings: &Settings, shots: bool) -> Vec<Value> {
+    std::fs::read_to_string(history_meta_path(settings, shots))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default()
+}
+
+fn history_list(settings: &Settings, shots: bool) -> Value {
+    let arr = history_read(settings, shots);
+    let items: Vec<Value> = arr
+        .iter()
+        .take(60)
+        .filter_map(|item| {
+            let id = item.get("id").and_then(Value::as_str)?;
+            let path = item.get("path").and_then(Value::as_str).unwrap_or("");
+            if !path.is_empty() && !std::path::Path::new(path).exists() {
+                return None;
+            }
+            let title = item
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or(if shots { "截图" } else { "录屏" });
+            let time = item.get("time").and_then(Value::as_str).unwrap_or("");
+            let mut subtitle = time.to_string();
+            if shots {
+                if let (Some(w), Some(h)) = (
+                    item.get("w").and_then(Value::as_u64),
+                    item.get("h").and_then(Value::as_u64),
+                ) {
+                    subtitle = format!("{time} · {w}×{h}");
+                }
+            }
+            Some(json!({
+                "id": id,
+                "title": title,
+                "subtitle": subtitle,
+                "description": path,
+                "status": if shots { "截图" } else { "录屏" },
+                "status_kind": "info",
+            }))
+        })
+        .collect();
+    json!({ "items": items })
+}
+
+fn history_action(settings: &Settings, shots: bool, args: &Value) -> Value {
+    let item = args.get("item").and_then(Value::as_str).unwrap_or("");
+    let action = args.get("action").and_then(Value::as_str).unwrap_or("");
+    if item.is_empty() || action.is_empty() {
+        return json!({ "ok": false, "message": "缺少历史条目或操作" });
+    }
+    let mut arr = history_read(settings, shots);
+    let Some(pos) = arr
+        .iter()
+        .position(|x| x.get("id").and_then(Value::as_str) == Some(item))
+    else {
+        return json!({ "ok": false, "message": "历史记录不存在" });
+    };
+    let path = arr[pos]
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    match action {
+        "copy" => {
+            if !shots {
+                return json!({ "ok": false, "message": "仅截图支持复制" });
+            }
+            match image::open(&path) {
+                Ok(img) => match copy_rgba_to_clipboard(&img.to_rgba8()) {
+                    Ok(()) => json!({ "ok": true, "message": "已复制历史截图到剪贴板" }),
+                    Err(err) => json!({ "ok": false, "message": format!("复制失败：{err}") }),
+                },
+                Err(err) => json!({ "ok": false, "message": format!("读取图片失败：{err}") }),
+            }
+        }
+        "open" => {
+            if !std::path::Path::new(&path).exists() {
+                return json!({ "ok": false, "message": "文件已不存在" });
+            }
+            let spawned = if shots {
+                Command::new("explorer").arg(&path).spawn()
+            } else {
+                Command::new("explorer").arg(format!("/select,{path}")).spawn()
+            };
+            match spawned {
+                Ok(_) => json!({ "ok": true, "message": "已打开" }),
+                Err(err) => json!({ "ok": false, "message": format!("打开失败：{err}") }),
+            }
+        }
+        "delete" => {
+            let _ = std::fs::remove_file(&path);
+            arr.remove(pos);
+            let meta = history_meta_path(settings, shots);
+            if let Some(parent) = meta.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&meta, Value::Array(arr).to_string());
+            json!({ "ok": true, "message": "已删除历史记录" })
+        }
+        other => json!({ "ok": false, "message": format!("未知操作：{other}") }),
     }
 }
 
@@ -699,7 +815,8 @@ fn run_server() -> i32 {
                             .get("command")
                             .and_then(Value::as_str)
                             .unwrap_or("");
-                        let result = runner.invoke(command);
+                        let args = params.get("args").cloned().unwrap_or(Value::Null);
+                        let result = runner.invoke(command, &args);
                         if has_id {
                             respond_result(&id, result);
                         }
@@ -731,7 +848,7 @@ fn run_server() -> i32 {
 
 fn selftest_cli() -> i32 {
     let mut runner = Runner::new();
-    let result = runner.invoke("selftest");
+    let result = runner.invoke("selftest", &Value::Null);
     println!("{result}");
     if result.get("ok").and_then(Value::as_bool) == Some(true) {
         0
