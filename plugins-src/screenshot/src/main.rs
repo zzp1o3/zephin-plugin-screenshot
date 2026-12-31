@@ -44,8 +44,6 @@ pub(crate) struct ShotConfig {
     pub smart_mode: String,
     #[serde(default = "default_scroll_interval")]
     pub scroll_interval_ms: u32,
-    #[serde(default = "default_crosshair_guides")]
-    pub crosshair_guides: bool,
 }
 
 fn default_smart_mode() -> String {
@@ -53,9 +51,6 @@ fn default_smart_mode() -> String {
 }
 fn default_scroll_interval() -> u32 {
     380
-}
-fn default_crosshair_guides() -> bool {
-    true
 }
 
 fn default_rec_fps() -> u32 {
@@ -88,7 +83,6 @@ impl Default for ShotConfig {
             record_audio: "none".to_string(),
             smart_mode: "window_sub_element".to_string(),
             scroll_interval_ms: 380,
-            crosshair_guides: true,
         }
     }
 }
@@ -106,7 +100,6 @@ struct Settings {
     record_audio: String,
     smart_mode: String,
     scroll_interval_ms: u32,
-    crosshair_guides: bool,
 }
 
 impl Default for Settings {
@@ -123,7 +116,6 @@ impl Default for Settings {
             record_audio: "none".to_string(),
             smart_mode: "window_sub_element".to_string(),
             scroll_interval_ms: 380,
-            crosshair_guides: true,
         }
     }
 }
@@ -176,10 +168,6 @@ impl Settings {
             .and_then(Value::as_u64)
             .unwrap_or(380)
             .clamp(120, 1000) as u32;
-        s.crosshair_guides = v
-            .get("crosshair_guides")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
         s
     }
 
@@ -205,7 +193,6 @@ impl Settings {
             record_audio: self.record_audio.clone(),
             smart_mode: self.smart_mode.clone(),
             scroll_interval_ms: self.scroll_interval_ms,
-            crosshair_guides: self.crosshair_guides,
         }
     }
 }
@@ -512,7 +499,6 @@ impl Runner {
             "record_audio": cfg.record_audio,
             "smart_mode": cfg.smart_mode,
             "scroll_interval_ms": cfg.scroll_interval_ms,
-            "crosshair_guides": cfg.crosshair_guides,
         }))
         .map_err(|e| e.to_string())
     }

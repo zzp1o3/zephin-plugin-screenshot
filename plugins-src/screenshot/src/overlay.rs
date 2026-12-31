@@ -2887,19 +2887,6 @@ impl eframe::App for ShotApp {
         }
 
         if !self.frozen && self.editing.is_none() {
-            if self.cfg.crosshair_guides {
-                if let Some(p) = pointer_pos {
-                    let over_tb = self.toolbar_rect.contains(p);
-                    let on_sel_tool = self.tool != Tool::Move
-                        && self
-                            .selection
-                            .map(|s| s.contains(p))
-                            .unwrap_or(false);
-                    if !over_tb && screen.contains(p) && (self.selection.is_none() || on_sel_tool) {
-                        crate::crosshair::draw_guides(&painter, screen, p, 9.0);
-                    }
-                }
-            }
             self.draw_magnifier(&painter, screen, pointer_pos);
         }
 
