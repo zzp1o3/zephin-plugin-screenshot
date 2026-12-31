@@ -669,15 +669,18 @@ impl ShotApp {
         }
     }
 
+    /// 命中测试：返回光标处最上层（最后绘制）的标注索引。
+    fn eraser_target(&self, pos: Pos2, painter: &egui::Painter) -> Option<usize> {
+        self.annotations
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, ann)| ann.bounds(painter).contains(pos))
+            .map(|(i, _)| i)
+    }
+
     fn erase_at(&mut self, pos: Pos2, painter: &egui::Painter) {
-        let mut hit = None;
-        for (i, ann) in self.annotations.iter().enumerate().rev() {
-            if ann.bounds(painter).contains(pos) {
-                hit = Some(i);
-                break;
-            }
-        }
-        if let Some(i) = hit {
+        if let Some(i) = self.eraser_target(pos, painter) {
             self.push_undo();
             self.annotations.remove(i);
         }
@@ -2314,6 +2317,58 @@ impl eframe::App for ShotApp {
             if let Some(d) = &self.drawing {
                 if let Some(ann) = self.preview_annotation(d) {
                     ann.paint(&clip, &self.img, screen);
+                }
+                // 马赛克框选时用高对比红框标出当前框选区域（白描边 + 红框）
+                if self.tool == Tool::Mosaic && self.mode != OverlayMode::Record {
+                    let rect = Rect::from_two_pos(d.start, d.current).intersect(sel);
+                    if rect.width() > 1.0 && rect.height() > 1.0 {
+                        painter.rect_stroke(
+                            rect,
+                            egui::CornerRadius::ZERO,
+                            Stroke::new(3.5, Color32::WHITE),
+                            StrokeKind::Outside,
+                        );
+                        painter.rect_stroke(
+                            rect,
+                            egui::CornerRadius::ZERO,
+                            Stroke::new(2.5, Color32::from_rgb(255, 45, 60)),
+                            StrokeKind::Outside,
+                        );
+                    }
+                }
+            }
+            // 橡皮悬停删除预览：高亮即将被删除的元素
+            if !self.frozen && self.tool == Tool::Eraser {
+                if let Some(p) = pointer_pos {
+                    if sel.contains(p) {
+                        if let Some(idx) = self.eraser_target(p, &painter) {
+                            let b = self.annotations[idx].bounds(&painter).expand(5.0);
+                            painter.rect_filled(
+                                b,
+                                egui::CornerRadius::same(6),
+                                Color32::from_rgba_unmultiplied(255, 45, 60, 46),
+                            );
+                            painter.rect_stroke(
+                                b,
+                                egui::CornerRadius::same(6),
+                                Stroke::new(2.0, Color32::from_rgb(255, 60, 72)),
+                                StrokeKind::Outside,
+                            );
+                            let label_pos = Pos2::new(b.left(), (b.top() - 22.0).max(screen.top() + 4.0));
+                            painter.rect_filled(
+                                Rect::from_min_size(label_pos, egui::vec2(58.0, 18.0)),
+                                egui::CornerRadius::same(4),
+                                Color32::from_rgba_unmultiplied(200, 36, 48, 225),
+                            );
+                            painter.text(
+                                label_pos + egui::vec2(29.0, 9.0),
+                                egui::Align2::CENTER_CENTER,
+                                "将删除",
+                                FontId::proportional(11.0),
+                                Color32::WHITE,
+                            );
+                        }
+                    }
                 }
             }
         }
