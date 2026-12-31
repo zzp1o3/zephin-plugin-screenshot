@@ -670,12 +670,13 @@ impl ShotApp {
     }
 
     /// 命中测试：返回光标处最上层（最后绘制）的标注索引。
+    /// 判定统一走 `Annotation::hit_test`（按元素实际线条/可见区域），不按外接框。
     fn eraser_target(&self, pos: Pos2, painter: &egui::Painter) -> Option<usize> {
         self.annotations
             .iter()
             .enumerate()
             .rev()
-            .find(|(_, ann)| ann.bounds(painter).contains(pos))
+            .find(|(_, ann)| ann.hit_test(pos, painter))
             .map(|(i, _)| i)
     }
 

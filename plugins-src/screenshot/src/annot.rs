@@ -141,6 +141,73 @@ impl Annotation {
         }
     }
 
+    /// 统一的精确命中测试：以元素的实际可见几何为准。
+    /// - 线性/描边元素（矩形、椭圆、箭头、直线、画笔）：只有指针靠近实际线条才命中，空心内部不命中；
+    /// - 填充元素（高亮、马赛克）：命中其覆盖区域；
+    /// - 文字/序号：命中其可见字形/圆形范围。
+    /// 新增元素类型时必须在这里补充分支，橡皮擦预览与删除共用这一处判定。
+    pub fn hit_test(&self, pos: Pos2, painter: &egui::Painter) -> bool {
+        let tol = (self.width * 0.5 + 4.0).max(5.0);
+        match &self.shape {
+            Shape::Rect { a, b } => {
+                let rect = Rect::from_two_pos(*a, *b);
+                let pts = [
+                    rect.left_top(),
+                    rect.right_top(),
+                    rect.right_bottom(),
+                    rect.left_bottom(),
+                    rect.left_top(),
+                ];
+                near_polyline(pos, &pts, tol)
+            }
+            Shape::Ellipse { a, b } => {
+                let rect = Rect::from_two_pos(*a, *b);
+                let c = rect.center();
+                let rx = (rect.width() * 0.5).max(0.5);
+                let ry = (rect.height() * 0.5).max(0.5);
+                let mut pts = Vec::with_capacity(65);
+                for i in 0..=64 {
+                    let t = i as f32 / 64.0 * std::f32::consts::TAU;
+                    pts.push(Pos2::new(c.x + rx * t.cos(), c.y + ry * t.sin()));
+                }
+                near_polyline(pos, &pts, tol)
+            }
+            Shape::Arrow { a, b } => {
+                let delta = *b - *a;
+                let len = delta.length();
+                if len < 1.0 {
+                    return (pos - *a).length() <= tol;
+                }
+                let dir = delta / len;
+                let head = (self.width * 4.0).max(14.0).min(len);
+                let base = *b - dir * head;
+                let perp = egui::vec2(-dir.y, dir.x);
+                let left = base + perp * head * 0.5;
+                let right = base - perp * head * 0.5;
+                near_segment(pos, *a, base, tol)
+                    || near_segment(pos, *b, left, tol)
+                    || near_segment(pos, *b, right, tol)
+            }
+            Shape::Line { a, b } => near_segment(pos, *a, *b, tol),
+            Shape::Pen { points } => {
+                if points.len() >= 2 {
+                    near_polyline(pos, points, tol)
+                } else if let Some(p) = points.first() {
+                    (pos - *p).length() <= self.width * 0.5 + tol
+                } else {
+                    false
+                }
+            }
+            Shape::Highlight { a, b } | Shape::Mosaic { a, b } => {
+                Rect::from_two_pos(*a, *b).expand(2.0).contains(pos)
+            }
+            Shape::Text { .. } => self.bounds(painter).contains(pos),
+            Shape::Number { pos: center, .. } => {
+                (*center - pos).length() <= number_radius(self.font_size) + 3.0
+            }
+        }
+    }
+
     pub fn paint(&self, painter: &egui::Painter, base: &RgbaImage, win_rect: Rect) {
         let stroke = Stroke::new(self.width.max(1.0), self.color);
         match &self.shape {
@@ -229,6 +296,26 @@ impl Annotation {
             }
         }
     }
+}
+
+/// 点到线段的最近距离。
+fn dist_point_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
+    let ab = b - a;
+    let len2 = ab.length_sq();
+    if len2 <= f32::EPSILON {
+        return (p - a).length();
+    }
+    let t = (((p - a).dot(ab)) / len2).clamp(0.0, 1.0);
+    let proj = a + ab * t;
+    (p - proj).length()
+}
+
+fn near_segment(p: Pos2, a: Pos2, b: Pos2, tol: f32) -> bool {
+    dist_point_segment(p, a, b) <= tol
+}
+
+fn near_polyline(p: Pos2, pts: &[Pos2], tol: f32) -> bool {
+    pts.windows(2).any(|w| near_segment(p, w[0], w[1], tol))
 }
 
 pub fn number_radius(font_size: f32) -> f32 {
