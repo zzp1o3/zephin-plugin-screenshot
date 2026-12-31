@@ -3,7 +3,7 @@
   "id": "com.zephin.screenshot",
   "name": "截图",
   "description": "截图 / 录屏 / 滚动长截图：自动框选、聚焦窗口、标注、复制保存固定、MP4/GIF 录屏、自动滚动拼接。",
-  "version": "1.6.3",
+  "version": "1.7.0",
   "min_host_version": "0.1.0",
   "author": {
     "name": "Zephin",
@@ -30,6 +30,18 @@
       "id": "ffmpeg",
       "optional": true,
       "reason": "录屏 MP4/GIF 编码"
+    },
+    {
+      "kind": "runtime",
+      "id": "ocr-worker",
+      "optional": true,
+      "reason": "本地 OCR 引擎（文字识别）"
+    },
+    {
+      "kind": "shared_asset",
+      "id": "ocr-models-ppocrv6",
+      "optional": true,
+      "reason": "本地 OCR 模型（文字识别）"
     }
   ],
   "contributes": {
@@ -166,6 +178,22 @@
             "step": 20,
             "default": 380,
             "suffix": "ms"
+          },
+          {
+            "type": "select",
+            "key": "ocr_model",
+            "label": "OCR 模型",
+            "options": [
+              [
+                "small",
+                "PP-OCRv6 Small（推荐，约 31 MB）"
+              ],
+              [
+                "tiny",
+                "PP-OCRv6 Tiny（约 6 MB）"
+              ]
+            ],
+            "default": "small"
           }
         ]
       }

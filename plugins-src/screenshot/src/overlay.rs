@@ -5,7 +5,7 @@
 //! 因此预览与导出（含文字、马赛克等）完全一致。
 
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
@@ -19,8 +19,8 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, SetForegroundWindow, ShowWindow,
-    SW_HIDE, SW_SHOW,
+    GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, SetForegroundWindow, SetWindowPos,
+    ShowWindow, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
 };
 use zephin_ui::theme::{palette, shadow_card};
 use zephin_ui::widgets::{SoftButton, tilt_slider};
@@ -30,8 +30,8 @@ use crate::scroll::ScrollAxis;
 use crate::smart::SmartSelector;
 use crate::{ShotConfig, default_save_dir, expand_env};
 
-const TOOLBAR_W: f32 = 860.0;
-const TOOLBAR_H_EST: f32 = 146.0;
+const TOOLBAR_W: f32 = 1040.0;
+const TOOLBAR_H_EST: f32 = 190.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OverlayMode {
@@ -95,6 +95,70 @@ fn capture_monitor_under_cursor() -> Result<((i32, i32), f32, RgbaImage), String
         return Err("抓屏结果为空".into());
     }
     Ok((origin, scale, image))
+}
+
+/// 抓取整个虚拟桌面（所有显示器拼接成一张物理像素图），用于跨显示器框选。
+fn capture_virtual_desktop() -> Result<((i32, i32), f32, RgbaImage), String> {
+    let monitors = xcap::Monitor::all().map_err(|e| format!("枚举显示器失败: {e}"))?;
+    if monitors.is_empty() {
+        return capture_monitor_under_cursor();
+    }
+    let mut rects = Vec::new();
+    for m in &monitors {
+        let (Ok(x), Ok(y), Ok(w), Ok(h)) = (m.x(), m.y(), m.width(), m.height()) else {
+            continue;
+        };
+        if w == 0 || h == 0 {
+            continue;
+        }
+        rects.push((m.clone(), x, y, w, h));
+    }
+    if rects.is_empty() {
+        return capture_monitor_under_cursor();
+    }
+    let min_x = rects.iter().map(|r| r.1).min().unwrap_or(0);
+    let min_y = rects.iter().map(|r| r.2).min().unwrap_or(0);
+    let max_x = rects.iter().map(|r| r.1 + r.3 as i32).max().unwrap_or(min_x + 1);
+    let max_y = rects.iter().map(|r| r.2 + r.4 as i32).max().unwrap_or(min_y + 1);
+    let (vw, vh) = ((max_x - min_x).max(1) as u32, (max_y - min_y).max(1) as u32);
+    let mut canvas = RgbaImage::from_pixel(vw, vh, image::Rgba([0, 0, 0, 255]));
+    // 光标所在显示器的缩放因子作为覆盖层统一缩放基准（与窗口 DPI 对齐）
+    let mut cursor = windows::Win32::Foundation::POINT::default();
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut cursor);
+    }
+    let mut scale = rects[0].0.scale_factor().unwrap_or(1.0).max(0.25);
+    for (m, x, y, w, h) in &rects {
+        if cursor.x >= *x
+            && cursor.x < *x + *w as i32
+            && cursor.y >= *y
+            && cursor.y < *y + *h as i32
+        {
+            scale = m.scale_factor().unwrap_or(scale).max(0.25);
+        }
+    }
+    for (m, x, y, w, h) in &rects {
+        let img: RgbaImage = if let Ok(cap) =
+            zephin_capture::capture_monitor_at_point(*x + *w as i32 / 2, *y + *h as i32 / 2)
+        {
+            match RgbaImage::from_raw(cap.width, cap.height, cap.rgba) {
+                Some(img) => img,
+                None => RgbaImage::new(1, 1),
+            }
+        } else {
+            m.capture_image().unwrap_or_else(|_| RgbaImage::new(1, 1))
+        };
+        let ox = (*x - min_x) as i64;
+        let oy = (*y - min_y) as i64;
+        for (ix, iy, p) in img.enumerate_pixels() {
+            let tx = ox + ix as i64;
+            let ty = oy + iy as i64;
+            if tx >= 0 && ty >= 0 && tx < vw as i64 && ty < vh as i64 {
+                canvas.put_pixel(tx as u32, ty as u32, *p);
+            }
+        }
+    }
+    Ok(((min_x, min_y), scale, canvas))
 }
 
 /// 当前前台窗口的物理像素矩形（DWM 可见边框，排除自身进程）。
@@ -172,9 +236,17 @@ pub fn run_overlay(mode: &str) -> i32 {
     } else {
         None
     };
+    let virtual_ok = matches!(mode, "region" | "fullscreen");
     let captured = match (focus_target, last_point) {
         (Some((x, y, w, h)), _) => capture_monitor_at_point(x + w / 2, y + h / 2),
         (_, Some((cx, cy))) => capture_monitor_at_point(cx, cy),
+        _ if virtual_ok => match capture_virtual_desktop() {
+            Ok(v) => Ok(v),
+            Err(err) => {
+                eprintln!("Zephin 截图: 虚拟桌面抓取失败，回退单屏: {err}");
+                capture_monitor_under_cursor()
+            }
+        },
         _ => capture_monitor_under_cursor(),
     };
     let (origin, scale, image) = match captured {
@@ -356,12 +428,28 @@ struct Drawing {
     points: Vec<Pos2>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EditTarget {
+    NewText,
+    NewBubble,
+    NewWatermark,
+    Existing(usize),
+}
+
 struct TextEditState {
     pos: Pos2,
     text: String,
     color: Color32,
     font_size: f32,
     request_focus: bool,
+    target: EditTarget,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    strike: bool,
+    align: u8,
+    text_bg: bool,
+    text_stroke: bool,
 }
 
 struct Toast {
@@ -375,6 +463,7 @@ enum ExportKind {
     Copy,
     Save,
     Pin,
+    Ocr,
 }
 
 #[derive(Clone)]
@@ -388,6 +477,10 @@ struct ShotApp {
     tex: egui::TextureHandle,
     origin: (i32, i32),
     scale: f32,
+    /// 当前窗口客户区逻辑尺寸到物理像素的实际比例（覆盖层实际显示尺寸计算）
+    view_scale: f32,
+    /// 是否已按物理像素精确摆放到虚拟桌面范围
+    placed_window: bool,
     mode: OverlayMode,
     cfg: ShotConfig,
     windows: Vec<WinRect>,
@@ -408,6 +501,10 @@ struct ShotApp {
     record_window: Option<(isize, String)>,
     scroll_axis: ScrollAxis,
     selection: Option<Rect>,
+    /// 多区域选区：每个增/减区域（true=加选，false=减选），首个区域为 selection 本身
+    region_ops: Vec<(Rect, bool)>,
+    /// 正在拖拽新区域时：Some(true)=加选，Some(false)=减选，None=替换式新建
+    sel_region_mode: Option<bool>,
     sel_drag: Option<SelDrag>,
     sel_drag_current: Pos2,
     tool: Tool,
@@ -418,6 +515,28 @@ struct ShotApp {
     dash_style: u8,
     filled: bool,
     arrow_kind: u8,
+    /// 当前符号种类（0 勾 / 1 叉 / 2 问号 / 3 叹号 / 4 星 / 5 箭头）
+    symbol_kind: u8,
+    /// 文字样式默认值
+    font_bold: bool,
+    font_italic: bool,
+    font_underline: bool,
+    font_strike: bool,
+    font_align: u8,
+    text_bg: bool,
+    text_stroke: bool,
+    /// 矩形圆角默认半径
+    radius: f32,
+    /// 马赛克块大小默认值（0=自动）
+    mosaic_block: f32,
+    /// 最近使用的颜色
+    recent_colors: Vec<Color32>,
+    /// OCR 异步识别
+    ocr_busy: bool,
+    ocr_rx: Option<mpsc::Receiver<Result<crate::ocr::OcrResult, String>>>,
+    ocr_result: Option<crate::ocr::OcrResult>,
+    ocr_text: String,
+    ocr_panel: bool,
     annotations: Vec<Annotation>,
     /// 当前选中的标注元素（Move 工具点击元素线条/区域选中）
     selected_ann: Option<usize>,
@@ -482,6 +601,8 @@ impl ShotApp {
             tex,
             origin,
             scale,
+            view_scale: scale,
+            placed_window: false,
             mode,
             cfg,
             windows,
@@ -502,6 +623,8 @@ impl ShotApp {
             record_window: None,
             scroll_axis: ScrollAxis::Vertical,
             selection,
+            region_ops: selection.map(|r| vec![(r, true)]).unwrap_or_default(),
+            sel_region_mode: None,
             sel_drag: None,
             sel_drag_current: Pos2::ZERO,
             tool: Tool::Move,
@@ -511,6 +634,22 @@ impl ShotApp {
             dash_style: 0,
             filled: false,
             arrow_kind: 0,
+            symbol_kind: 0,
+            font_bold: false,
+            font_italic: false,
+            font_underline: false,
+            font_strike: false,
+            font_align: 0,
+            text_bg: false,
+            text_stroke: false,
+            radius: 0.0,
+            mosaic_block: 0.0,
+            recent_colors: Vec::new(),
+            ocr_busy: false,
+            ocr_rx: None,
+            ocr_result: None,
+            ocr_text: String::new(),
+            ocr_panel: false,
             annotations: Vec::new(),
             selected_ann: None,
             ann_drag: None,
@@ -574,6 +713,7 @@ impl ShotApp {
 
     fn apply_selection(&mut self, rect: Rect) {
         self.selection = Some(rect);
+        self.region_ops = vec![(rect, true)];
         self.save_last_selection(rect);
         self.hover_window = None;
         self.smart_candidates.clear();
@@ -591,13 +731,37 @@ impl ShotApp {
         self.tool = Tool::Move;
     }
 
+    /// 追加一个加选/减选区域并更新整体包围选区（保留已有标注）。
+    fn add_region_op(&mut self, rect: Rect, add: bool) {
+        if self.region_ops.is_empty() {
+            if let Some(sel) = self.selection {
+                self.region_ops.push((sel, true));
+            }
+        }
+        if add {
+            self.region_ops.push((rect, true));
+            let mut bound = Rect::NOTHING;
+            for (r, is_add) in &self.region_ops {
+                if *is_add {
+                    bound = bound.union(*r);
+                }
+            }
+            if bound.is_finite() {
+                self.selection = Some(bound);
+                self.save_last_selection(bound);
+            }
+        } else {
+            self.region_ops.push((rect, false));
+        }
+    }
+
     /// 把物理像素矩形（聚焦窗口）换算为逻辑坐标并预置为当前选区。
     fn apply_focus_rect(&mut self, rect: (i32, i32, i32, i32)) {
         let (iw, ih) = self.img.dimensions();
         if iw <= 8 || ih <= 8 {
             return;
         }
-        let scale = self.scale.max(0.1);
+        let scale = self.view_scale.max(0.1);
         let lw = iw as f32 / scale;
         let lh = ih as f32 / scale;
         let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(lw, lh));
@@ -628,7 +792,7 @@ impl ShotApp {
         if sel.width() < 4.0 || sel.height() < 4.0 {
             return;
         }
-        let scale = self.scale.max(0.1);
+        let scale = self.view_scale.max(0.1);
         let x = self.origin.0 + (sel.left() * scale).round() as i32;
         let y = self.origin.1 + (sel.top() * scale).round() as i32;
         let w = (sel.width() * scale).round().max(1.0) as i32;
@@ -659,7 +823,7 @@ impl ShotApp {
         if iw <= 8 || ih <= 8 {
             return;
         }
-        let scale = self.scale.max(0.1);
+        let scale = self.view_scale.max(0.1);
         let lw = iw as f32 / scale;
         let lh = ih as f32 / scale;
         let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(lw, lh));
@@ -699,6 +863,9 @@ impl ShotApp {
             },
             Tool::Highlight => Shape::Highlight { a, b },
             Tool::Mosaic => Shape::Mosaic { a, b },
+            Tool::Bracket => Shape::Bracket { a, b },
+            Tool::Spotlight => Shape::Spotlight { a, b },
+            Tool::Measure => Shape::Measure { a, b },
             _ => return None,
         };
         Some(Annotation {
@@ -710,6 +877,15 @@ impl ShotApp {
             filled: self.filled,
             arrow_kind: self.arrow_kind,
             arrow_bend: 0.22,
+            bold: self.font_bold,
+            italic: self.font_italic,
+            underline: self.font_underline,
+            strike: self.font_strike,
+            align: self.font_align,
+            text_bg: self.text_bg,
+            text_stroke: self.text_stroke,
+            radius: self.radius,
+            mosaic_block: self.mosaic_block,
         })
     }
 
@@ -738,27 +914,135 @@ impl ShotApp {
             color: self.color,
             font_size: self.font_size.max(14.0),
             request_focus: true,
+            target: EditTarget::NewText,
+            bold: self.font_bold,
+            italic: self.font_italic,
+            underline: self.font_underline,
+            strike: self.font_strike,
+            align: self.font_align,
+            text_bg: self.text_bg,
+            text_stroke: self.text_stroke,
         });
     }
 
+    fn start_bubble(&mut self, pos: Pos2) {
+        self.commit_text();
+        self.editing = Some(TextEditState {
+            pos,
+            text: String::new(),
+            color: self.color,
+            font_size: self.font_size.max(14.0),
+            request_focus: true,
+            target: EditTarget::NewBubble,
+            bold: self.font_bold,
+            italic: self.font_italic,
+            underline: self.font_underline,
+            strike: self.font_strike,
+            align: self.font_align,
+            text_bg: false,
+            text_stroke: false,
+        });
+    }
+
+    /// 双击进入已有文字/气泡/水印的重新编辑。
+    fn start_edit_existing(&mut self, idx: usize) -> bool {
+        let Some(ann) = self.annotations.get(idx) else {
+            return false;
+        };
+        let (pos, text, color, font_size, bold, italic, underline, strike, align, text_bg, text_stroke) =
+            match &ann.shape {
+                Shape::Text { pos, text } | Shape::Bubble { pos, text } | Shape::Watermark { pos, text } => (
+                    *pos,
+                    text.clone(),
+                    ann.color,
+                    ann.font_size.max(12.0),
+                    ann.bold,
+                    ann.italic,
+                    ann.underline,
+                    ann.strike,
+                    ann.align,
+                    ann.text_bg,
+                    ann.text_stroke,
+                ),
+                _ => return false,
+            };
+        self.commit_text();
+        self.editing = Some(TextEditState {
+            pos,
+            text,
+            color,
+            font_size,
+            request_focus: true,
+            target: EditTarget::Existing(idx),
+            bold,
+            italic,
+            underline,
+            strike,
+            align,
+            text_bg,
+            text_stroke,
+        });
+        true
+    }
+
     fn finish_text_edit(&mut self, edit: TextEditState) {
-        if edit.text.trim().is_empty() {
+        let text = edit.text.clone();
+        if let EditTarget::Existing(idx) = edit.target {
+            if idx >= self.annotations.len() {
+                return;
+            }
+            if text.trim().is_empty() {
+                self.push_undo();
+                self.annotations.remove(idx);
+                self.selected_ann = None;
+                return;
+            }
+            self.push_undo();
+            match &mut self.annotations[idx].shape {
+                Shape::Text { pos, text: t }
+                | Shape::Bubble { pos, text: t }
+                | Shape::Watermark { pos, text: t } => {
+                    *pos = edit.pos;
+                    *t = text;
+                }
+                _ => {}
+            }
             return;
         }
-        self.push_undo();
-        self.annotations.push(Annotation {
-            shape: Shape::Text {
+        if text.trim().is_empty() {
+            return;
+        }
+        let shape = match edit.target {
+            EditTarget::NewBubble => Shape::Bubble {
                 pos: edit.pos,
-                text: edit.text,
+                text: text.clone(),
             },
-            color: edit.color,
-            width: self.width,
-            font_size: edit.font_size,
-            dash: 0,
-            filled: false,
-            arrow_kind: 0,
-            arrow_bend: 0.22,
-        });
+            EditTarget::NewWatermark => Shape::Watermark {
+                pos: edit.pos,
+                text: text.clone(),
+            },
+            _ => Shape::Text {
+                pos: edit.pos,
+                text: text.clone(),
+            },
+        };
+        let mut ann = Annotation::plain(shape, edit.color, self.width, edit.font_size.max(12.0));
+        ann.bold = edit.bold;
+        ann.italic = edit.italic;
+        ann.underline = edit.underline;
+        ann.strike = edit.strike;
+        ann.align = edit.align;
+        ann.text_bg = edit.text_bg;
+        ann.text_stroke = edit.text_stroke;
+        self.push_undo();
+        self.annotations.push(ann);
+        self.remember_color(edit.color);
+    }
+
+    fn remember_color(&mut self, color: Color32) {
+        self.recent_colors.retain(|c| *c != color);
+        self.recent_colors.insert(0, color);
+        self.recent_colors.truncate(8);
     }
 
     fn commit_text(&mut self) {
@@ -783,6 +1067,125 @@ impl ShotApp {
             self.push_undo();
             self.annotations.remove(i);
             self.selected_ann = None;
+        }
+    }
+
+    fn start_ocr(&mut self, ctx: &egui::Context, _screen: Rect) {
+        if self.pending_export.is_some() || self.frozen || self.ocr_busy {
+            return;
+        }
+        self.commit_text();
+        self.finish_drawing();
+        if self.selection.is_none() {
+            return;
+        }
+        self.pending_export = Some(ExportKind::Ocr);
+        self.export_started = Some(Instant::now());
+        self.frozen = true;
+        self.shot_requested = false;
+        self.shot_result = None;
+        ctx.request_repaint();
+    }
+
+    fn poll_ocr(&mut self, ctx: &egui::Context) {
+        if self.ocr_rx.is_none() {
+            return;
+        }
+        let result = self
+            .ocr_rx
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok());
+        if let Some(res) = result {
+            self.ocr_rx = None;
+            self.ocr_busy = false;
+            match res {
+                Ok(out) => {
+                    self.ocr_text = out.joined_text();
+                    self.ocr_result = Some(out);
+                    self.ocr_panel = true;
+                    self.frozen = false;
+                    ctx.request_repaint();
+                }
+                Err(err) => {
+                    self.show_toast(err, true);
+                    ctx.request_repaint();
+                }
+            }
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(60));
+        }
+    }
+
+    fn draw_ocr_panel(&mut self, ctx: &egui::Context, screen: Rect) {
+        if !self.ocr_panel {
+            return;
+        }
+        let dark = zephin_ui::theme::system_prefers_dark();
+        let pal = palette(dark);
+        let width = 380.0_f32.min(screen.width() - 24.0);
+        let height = 320.0_f32.min(screen.height() - 24.0);
+        let x = (screen.right() - width - 12.0).max(screen.left() + 12.0);
+        let y = (screen.top() + 12.0).min((screen.bottom() - height - 12.0).max(screen.top() + 12.0));
+        let mut do_copy = false;
+        let mut do_close = false;
+        egui::Area::new(egui::Id::new("zephin_ocr_panel"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(Pos2::new(x, y))
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(pal.card)
+                    .corner_radius(10)
+                    .inner_margin(egui::Margin::same(10))
+                    .shadow(shadow_card(dark))
+                    .show(ui, |ui| {
+                        ui.set_width(width - 20.0);
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("文字识别结果").strong());
+                            if let Some(res) = &self.ocr_result {
+                                ui.label(
+                                    egui::RichText::new(format!("{} 行", res.lines.len()))
+                                        .small()
+                                        .color(pal.muted),
+                                );
+                            }
+                        });
+                        ui.add_space(4.0);
+                        egui::ScrollArea::vertical()
+                            .max_height(height - 90.0)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut self.ocr_text)
+                                        .desired_width(f32::INFINITY)
+                                        .desired_rows(8)
+                                        .frame(egui::Frame::NONE),
+                                );
+                            });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if ui.add(SoftButton::primary("复制并关闭").small()).clicked() {
+                                do_copy = true;
+                                do_close = true;
+                            }
+                            if ui.add(SoftButton::new("复制").small()).clicked() {
+                                do_copy = true;
+                            }
+                            if ui.add(SoftButton::new("关闭").small()).clicked() {
+                                do_close = true;
+                            }
+                        });
+                    });
+            });
+        if do_copy {
+            if let Ok(mut cb) = arboard::Clipboard::new() {
+                if cb.set_text(self.ocr_text.clone()).is_ok() {
+                    self.show_toast("已复制识别文字", false);
+                } else {
+                    self.show_toast("复制失败", true);
+                }
+            }
+        }
+        if do_close {
+            self.ocr_panel = false;
         }
     }
 
@@ -813,13 +1216,13 @@ impl ShotApp {
 
     fn logical_size(&self) -> Vec2 {
         let (w, h) = self.img.dimensions();
-        egui::vec2(w as f32 / self.scale.max(0.1), h as f32 / self.scale.max(0.1))
+        egui::vec2(w as f32 / self.view_scale.max(0.1), h as f32 / self.view_scale.max(0.1))
     }
 
     fn abs_origin_logical(&self) -> Pos2 {
         Pos2::new(
-            self.origin.0 as f32 / self.scale.max(0.1),
-            self.origin.1 as f32 / self.scale.max(0.1),
+            self.origin.0 as f32 / self.view_scale.max(0.1),
+            self.origin.1 as f32 / self.view_scale.max(0.1),
         )
     }
 
@@ -908,14 +1311,12 @@ impl ShotApp {
             if w < 8 || h < 8 {
                 continue;
             }
-            let x = (l - self.origin.0) as f32 / self.scale.max(0.1);
-            let y = (t - self.origin.1) as f32 / self.scale.max(0.1);
+            let vs = self.view_scale.max(0.1);
+            let x = (l - self.origin.0) as f32 / vs;
+            let y = (t - self.origin.1) as f32 / vs;
             let rect = Rect::from_min_size(
                 Pos2::new(x, y),
-                egui::vec2(
-                    w as f32 / self.scale.max(0.1),
-                    h as f32 / self.scale.max(0.1),
-                ),
+                egui::vec2(w as f32 / vs, h as f32 / vs),
             )
             .intersect(screen);
             if rect.width() < 8.0 || rect.height() < 8.0 {
@@ -1189,7 +1590,7 @@ impl ShotApp {
             .arg(format!("{by:.1}"))
             .arg(format!("{:.1}", sel.width()))
             .arg(format!("{:.1}", sel.height()))
-            .arg(format!("{:.3}", self.scale))
+            .arg(format!("{:.3}", self.view_scale.max(0.1)))
             .arg(if self.cfg.record_mouse { "1" } else { "0" })
             .arg(&self.cfg.record_audio)
             .stdin(Stdio::null())
@@ -1267,14 +1668,21 @@ impl ShotApp {
     }
 
     fn spawn_pin(&self, img: &RgbaImage, sel: Rect) -> Result<(), String> {
-        let px = self.origin.0 + (sel.min.x * self.scale).round() as i32;
-        let py = self.origin.1 + (sel.min.y * self.scale).round() as i32;
-        let pw = (sel.width() * self.scale).round().max(1.0) as u32;
-        let ph = (sel.height() * self.scale).round().max(1.0) as u32;
-        self.spawn_pin_buffer(img, px, py, pw, ph, self.scale)
+        let vs = self.view_scale.max(0.1);
+        let px = self.origin.0 + (sel.min.x * vs).round() as i32;
+        let py = self.origin.1 + (sel.min.y * vs).round() as i32;
+        let pw = (sel.width() * vs).round().max(1.0) as u32;
+        let ph = (sel.height() * vs).round().max(1.0) as u32;
+        self.spawn_pin_buffer(img, px, py, pw, ph, vs)
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context, screen: Rect) {
+        if self.ocr_panel {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.ocr_panel = false;
+            }
+            return;
+        }
         if self.pending_export.is_some() || self.frozen {
             // 冻结帧/等待导出期间其余快捷键失效，但始终允许 Esc 关闭窗口避免卡死。
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -1454,6 +1862,18 @@ impl ShotApp {
                 Some(Tool::Number)
             } else if pressed(egui::Key::E) {
                 Some(Tool::Eraser)
+            } else if pressed(egui::Key::F) {
+                Some(Tool::Symbol)
+            } else if pressed(egui::Key::Q) {
+                Some(Tool::Bubble)
+            } else if pressed(egui::Key::K) {
+                Some(Tool::Bracket)
+            } else if pressed(egui::Key::S) {
+                Some(Tool::Spotlight)
+            } else if pressed(egui::Key::D) {
+                Some(Tool::Measure)
+            } else if pressed(egui::Key::W) {
+                Some(Tool::Watermark)
             } else {
                 None
             };
@@ -1464,7 +1884,7 @@ impl ShotApp {
     }
 
     fn handle_pointer(&mut self, ui: &mut egui::Ui, screen: Rect) {
-        if self.frozen {
+        if self.frozen || self.ocr_panel {
             return;
         }
         if self.editing.is_some() {
@@ -1646,10 +2066,12 @@ impl ShotApp {
                         delta = delta.max(-max_inset);
                     }
                     if delta != 0.0 {
-                        self.selection = Some(Rect::from_min_max(
+                        let grown = Rect::from_min_max(
                             Pos2::new(sel.left() - delta, sel.top() - delta),
                             Pos2::new(sel.right() + delta, sel.bottom() + delta),
-                        ));
+                        );
+                        self.selection = Some(grown);
+                        self.region_ops = vec![(grown, true)];
                     }
                 } else {
                     self.width = (self.width + steps as f32).clamp(1.0, 20.0);
@@ -1726,6 +2148,27 @@ impl ShotApp {
                 if let Some(sel) = self.selection {
                     if self.tool == Tool::Move {
                         let painter = ui.painter().clone();
+                        // 双击文字/气泡/水印：重新进入文本编辑
+                        let dbl = ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
+                        if dbl && sel.contains(p) {
+                            if let Some(idx) = self
+                                .annotations
+                                .iter()
+                                .enumerate()
+                                .rev()
+                                .find(|(_, ann)| {
+                                    matches!(
+                                        ann.shape,
+                                        Shape::Text { .. } | Shape::Bubble { .. } | Shape::Watermark { .. }
+                                    ) && ann.hit_test(p, &painter)
+                                })
+                                .map(|(i, _)| i)
+                            {
+                                self.selected_ann = Some(idx);
+                                self.start_edit_existing(idx);
+                                return;
+                            }
+                        }
                         // 先检测已选元素的 8 向编辑手柄
                         if let Some(idx) = self.selected_ann {
                             let node_hit = self.annotations.get(idx).and_then(|ann| {
@@ -1779,6 +2222,18 @@ impl ShotApp {
                             }
                         }
                         self.selected_ann = None;
+                        let mod_shift = ui.input(|i| i.modifiers.shift);
+                        let mod_alt = ui.input(|i| i.modifiers.alt);
+                        if mod_shift || mod_alt {
+                            // Shift+拖动：加选区域；Alt+拖动：减选区域
+                            self.record_window = None;
+                            self.snap_guides.clear();
+                            self.press_candidate = None;
+                            self.sel_region_mode = Some(mod_shift);
+                            self.sel_drag_current = p;
+                            self.sel_drag = Some(SelDrag::New { start: p });
+                            return;
+                        }
                         if let Some(handle) = hit_handle(sel, p, 7.0) {
                             self.record_window = None;
                             self.rebuild_snap_edges(screen);
@@ -1803,20 +2258,44 @@ impl ShotApp {
                     } else if sel.contains(p) {
                         match self.tool {
                             Tool::Text => self.start_text(p),
+                            Tool::Bubble => self.start_bubble(p),
+                            Tool::Symbol => {
+                                self.push_undo();
+                                let mut ann = Annotation::plain(
+                                    Shape::Symbol { pos: p, kind: self.symbol_kind },
+                                    self.color,
+                                    self.width,
+                                    self.font_size,
+                                );
+                                ann.bold = self.font_bold;
+                                self.annotations.push(ann);
+                                self.remember_color(self.color);
+                            }
+                            Tool::Watermark => {
+                                self.push_undo();
+                                let mut ann = Annotation::plain(
+                                    Shape::Watermark { pos: p, text: "Zephin 水印".to_string() },
+                                    self.color,
+                                    self.width,
+                                    self.font_size.max(16.0),
+                                );
+                                ann.italic = true;
+                                self.annotations.push(ann);
+                                self.remember_color(self.color);
+                            }
                             Tool::Number => {
                                 self.push_undo();
                                 let n = self.next_number;
                                 self.next_number += 1;
-                                self.annotations.push(Annotation {
-                                    shape: Shape::Number { pos: p, n },
-                                    color: self.color,
-                                    width: self.width,
-                                    font_size: self.font_size,
-                                    dash: 0,
-                                    filled: false,
-                                    arrow_kind: 0,
-                                    arrow_bend: 0.22,
-                                });
+                                let mut ann = Annotation::plain(
+                                    Shape::Number { pos: p, n },
+                                    self.color,
+                                    self.width,
+                                    self.font_size,
+                                );
+                                ann.bold = self.font_bold;
+                                ann.align = self.font_align;
+                                self.annotations.push(ann);
                             }
                             Tool::Eraser => {
                                 let painter = ui.painter().clone();
@@ -2016,8 +2495,10 @@ impl ShotApp {
                         right = right.clamp(screen.left(), screen.right());
                         top = top.clamp(screen.top(), screen.bottom());
                         bottom = bottom.clamp(screen.top(), screen.bottom());
-                        self.selection =
-                            Some(Rect::from_min_max(Pos2::new(left, top), Pos2::new(right, bottom)));
+                        let new_sel =
+                            Rect::from_min_max(Pos2::new(left, top), Pos2::new(right, bottom));
+                        self.selection = Some(new_sel);
+                        self.region_ops = vec![(new_sel, true)];
                     }
                 }
                 match &self.sel_drag {
@@ -2027,7 +2508,12 @@ impl ShotApp {
                             .clamp(screen.left() - orig.left(), screen.right() - orig.right());
                         let dy = (p.y - start_ptr.y)
                             .clamp(screen.top() - orig.top(), screen.bottom() - orig.bottom());
-                        self.selection = Some(orig.translate(egui::vec2(dx, dy)));
+                        let new_sel = orig.translate(egui::vec2(dx, dy));
+                        let move_delta = new_sel.min - orig.min;
+                        for (r, _) in &mut self.region_ops {
+                            *r = r.translate(move_delta);
+                        }
+                        self.selection = Some(new_sel);
                     }
                     Some(SelDrag::Resize { .. }) | None => {}
                 }
@@ -2053,11 +2539,16 @@ impl ShotApp {
             self.ann_resize = None;
             self.ann_node = None;
             self.snap_guides.clear();
+            let region_mode = self.sel_region_mode.take();
             if let Some(drag) = self.sel_drag.take() {
                 if let SelDrag::New { start } = drag {
                     let end = self.sel_drag_current;
                     let rect = Rect::from_two_pos(start, end);
-                    if rect.width() > 4.0 && rect.height() > 4.0 {
+                    if let Some(add) = region_mode {
+                        if rect.width() > 4.0 && rect.height() > 4.0 {
+                            self.add_region_op(rect.intersect(screen), add);
+                        }
+                    } else if rect.width() > 4.0 && rect.height() > 4.0 {
                         self.record_window = None;
                         self.apply_selection(rect.intersect(screen));
                     } else if let Some(target) = self.press_candidate.take() {
@@ -2104,11 +2595,41 @@ impl ShotApp {
         let Some(kind) = self.pending_export else {
             return;
         };
-        let cropped = crop_screenshot(&shot, screen, sel);
+        let cropped = crop_screenshot_regions(&shot, screen, sel, &self.region_ops);
         self.pending_export = None;
         self.export_started = None;
         self.shot_result = None;
         self.shot_requested = false;
+
+        if kind == ExportKind::Ocr {
+            self.frozen = false;
+            self.ocr_busy = true;
+            let dir = std::env::temp_dir();
+            let path = dir.join(format!(
+                "zephin-ocr-{}-{}.png",
+                std::process::id(),
+                chrono::Local::now().timestamp_millis()
+            ));
+            if let Err(err) = cropped.save_with_format(&path, image::ImageFormat::Png) {
+                self.ocr_busy = false;
+                self.show_toast(format!("保存识别图片失败：{err}"), true);
+                ctx.request_repaint();
+                return;
+            }
+            let (tx, rx) = mpsc::channel();
+            let shared = self.cfg.shared_dir.clone();
+            let data = self.cfg.data_dir.clone();
+            let model = self.cfg.ocr_model.clone();
+            std::thread::spawn(move || {
+                let res = crate::ocr::recognize(&shared, &data, &model, &path);
+                let _ = std::fs::remove_file(&path);
+                let _ = tx.send(res);
+            });
+            self.ocr_rx = Some(rx);
+            self.show_toast("正在识别文字…", false);
+            ctx.request_repaint();
+            return;
+        }
 
         // 导出前立刻藏起全屏覆盖层，让桌面先恢复实时画面；
         // 剪贴板写入 / PNG 编码 / 保存都在窗口隐藏后进行，避免“截图后再卡一下”。
@@ -2138,6 +2659,7 @@ impl ShotApp {
                 }
                 Err(err) => Some(format!("固定失败：{err}")),
             },
+            ExportKind::Ocr => None,
         };
         if let Some(err) = error {
             self.frozen = false;
@@ -2258,6 +2780,7 @@ impl ShotApp {
         let mut do_copy = false;
         let mut do_scroll = false;
         let mut do_record = false;
+        let mut do_ocr = false;
         let colors = swatches();
         let selected_ann = self.selected_ann.and_then(|i| self.annotations.get(i));
         let mut width = selected_ann.map(|a| a.width).unwrap_or(self.width);
@@ -2265,7 +2788,17 @@ impl ShotApp {
         let mut font_size = selected_ann.map(|a| a.font_size).unwrap_or(self.font_size);
         let orig_font_size = font_size;
         let active_tool = self.tool;
-        let show_font_slider = matches!(active_tool, Tool::Text | Tool::Number);
+        let sel_is_text = matches!(
+            selected_ann.map(|a| &a.shape),
+            Some(Shape::Text { .. } | Shape::Number { .. } | Shape::Bubble { .. } | Shape::Watermark { .. } | Shape::Symbol { .. })
+        );
+        let active_is_text = matches!(
+            active_tool,
+            Tool::Text | Tool::Number | Tool::Bubble | Tool::Watermark | Tool::Symbol
+        );
+        let show_text_row = sel_is_text || active_is_text;
+        let show_font_slider = matches!(active_tool, Tool::Text | Tool::Number | Tool::Bubble | Tool::Symbol | Tool::Watermark)
+            || sel_is_text;
         let sel_shape_is_stroke = matches!(
             selected_ann.map(|a| &a.shape),
             Some(Shape::Rect { .. } | Shape::Ellipse { .. } | Shape::Arrow { .. } | Shape::Line { .. } | Shape::Pen { .. })
@@ -2275,6 +2808,19 @@ impl ShotApp {
             Tool::Rect | Tool::Ellipse | Tool::Arrow | Tool::Line | Tool::Pen
         );
         let show_style_row = if let Some(a) = selected_ann {
+            matches!(
+                &a.shape,
+                Shape::Rect { .. }
+                    | Shape::Ellipse { .. }
+                    | Shape::Arrow { .. }
+                    | Shape::Line { .. }
+                    | Shape::Pen { .. }
+                    | Shape::Mosaic { .. }
+            )
+        } else {
+            active_is_stroke || active_tool == Tool::Mosaic
+        };
+        let show_dash = if let Some(a) = selected_ann {
             matches!(
                 &a.shape,
                 Shape::Rect { .. }
@@ -2304,6 +2850,40 @@ impl ShotApp {
         let orig_filled = filled_val;
         let orig_arrow = arrow_val;
         let active_color = selected_ann.map(|a| a.color).unwrap_or(self.color);
+        let mut custom_color = active_color;
+        let show_mosaic = match selected_ann.map(|a| &a.shape) {
+            Some(Shape::Mosaic { .. }) => true,
+            Some(_) => false,
+            None => active_tool == Tool::Mosaic,
+        };
+        let show_radius = match selected_ann.map(|a| &a.shape) {
+            Some(Shape::Rect { .. }) => true,
+            Some(_) => false,
+            None => active_tool == Tool::Rect,
+        };
+        let mut radius_val = selected_ann
+            .filter(|a| matches!(a.shape, Shape::Rect { .. }))
+            .map(|a| a.radius)
+            .unwrap_or(self.radius);
+        let orig_radius = radius_val;
+        let mut mosaic_val = selected_ann
+            .filter(|a| matches!(a.shape, Shape::Mosaic { .. }))
+            .map(|a| a.mosaic_block)
+            .unwrap_or(self.mosaic_block);
+        let orig_mosaic = mosaic_val;
+        let mut symbol_val = self.symbol_kind;
+        if let Some(Shape::Symbol { kind, .. }) = selected_ann.map(|a| &a.shape) {
+            symbol_val = *kind;
+        }
+        let mut bold_val = selected_ann.map(|a| a.bold).unwrap_or(self.font_bold);
+        let mut italic_val = selected_ann.map(|a| a.italic).unwrap_or(self.font_italic);
+        let mut underline_val = selected_ann.map(|a| a.underline).unwrap_or(self.font_underline);
+        let mut strike_val = selected_ann.map(|a| a.strike).unwrap_or(self.font_strike);
+        let mut align_val = selected_ann.map(|a| a.align).unwrap_or(self.font_align);
+        let mut bg_val = selected_ann.map(|a| a.text_bg).unwrap_or(self.text_bg);
+        let mut stroke_val = selected_ann.map(|a| a.text_stroke).unwrap_or(self.text_stroke);
+        let (orig_bold, orig_italic, orig_underline, orig_strike, orig_align, orig_bg, orig_stroke) =
+            (bold_val, italic_val, underline_val, strike_val, align_val, bg_val, stroke_val);
 
         let area = egui::Area::new(egui::Id::unique("zephin_shot_toolbar"))
             .order(egui::Order::Foreground)
@@ -2316,8 +2896,9 @@ impl ShotApp {
                     .shadow(shadow_card(dark))
                     .show(ui, |ui| {
                         ui.set_width(TOOLBAR_W - 20.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 5.0;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.spacing_mut().item_spacing.y = 4.0;
                             for tool in Tool::ALL {
                                 let btn = if active_tool == tool {
                                     SoftButton::primary(tool.label())
@@ -2325,7 +2906,7 @@ impl ShotApp {
                                     SoftButton::new(tool.label())
                                 };
                                 let resp = ui.add(
-                                    btn.small().min_size(egui::vec2(52.0, 28.0)),
+                                    btn.small().min_size(egui::vec2(46.0, 26.0)),
                                 );
                                 if resp
                                     .on_hover_text(format!("{}（{}）", tool.label(), tool.hint()))
@@ -2339,6 +2920,17 @@ impl ShotApp {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             for c in colors {
+                                if color_swatch(ui, c, active_color == c).clicked() {
+                                    clicked_color = Some(c);
+                                }
+                            }
+                            // 自定义取色器（支持任意颜色）
+                            if ui.color_edit_button_srgba(&mut custom_color).changed() {
+                                clicked_color = Some(custom_color);
+                            }
+                            // 最近使用的颜色
+                            let recent = self.recent_colors.clone();
+                            for c in recent.into_iter().take(5) {
                                 if color_swatch(ui, c, active_color == c).clicked() {
                                     clicked_color = Some(c);
                                 }
@@ -2432,6 +3024,17 @@ impl ShotApp {
                                 }
                                 if ui
                                     .add(
+                                        SoftButton::new(if self.ocr_busy { "识别中…" } else { "识别文字" })
+                                            .small()
+                                            .min_size(egui::vec2(70.0, 28.0)),
+                                    )
+                                    .on_hover_text("对当前选区做 OCR 文字识别（使用共享 OCR 模型）")
+                                    .clicked()
+                                {
+                                    do_ocr = true;
+                                }
+                                if ui
+                                    .add(
                                         SoftButton::new("取消")
                                             .small()
                                             .min_size(egui::vec2(46.0, 28.0)),
@@ -2446,15 +3049,17 @@ impl ShotApp {
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 5.0;
-                                ui.label(egui::RichText::new("线型").small().color(pal.muted));
-                                for (label, val) in [("实线", 0u8), ("虚线", 1), ("点线", 2)] {
-                                    let btn = if dash_val == val {
-                                        SoftButton::primary(label)
-                                    } else {
-                                        SoftButton::new(label)
-                                    };
-                                    if ui.add(btn.small().min_size(egui::vec2(42.0, 24.0))).clicked() {
-                                        dash_val = val;
+                                if show_dash {
+                                    ui.label(egui::RichText::new("线型").small().color(pal.muted));
+                                    for (label, val) in [("实线", 0u8), ("虚线", 1), ("点线", 2)] {
+                                        let btn = if dash_val == val {
+                                            SoftButton::primary(label)
+                                        } else {
+                                            SoftButton::new(label)
+                                        };
+                                        if ui.add(btn.small().min_size(egui::vec2(42.0, 24.0))).clicked() {
+                                            dash_val = val;
+                                        }
                                     }
                                 }
                                 if show_fill {
@@ -2465,6 +3070,29 @@ impl ShotApp {
                                     };
                                     if ui.add(btn.small().min_size(egui::vec2(42.0, 24.0))).clicked() {
                                         filled_val = !filled_val;
+                                    }
+                                }
+                                if show_radius {
+                                    for (label, val) in [("直角", 0.0_f32), ("小圆角", 8.0), ("大圆角", 18.0)] {
+                                        let active = if val == 0.0 { radius_val < 0.5 } else { (radius_val - val).abs() < 0.5 };
+                                        let btn = if active { SoftButton::primary(label) } else { SoftButton::new(label) };
+                                        if ui.add(btn.small().min_size(egui::vec2(46.0, 24.0))).clicked() {
+                                            radius_val = val;
+                                        }
+                                    }
+                                }
+                                if show_mosaic {
+                                    ui.label(egui::RichText::new("块大小").small().color(pal.muted));
+                                    for (label, val) in [("小", 8.0_f32), ("中", 14.0), ("大", 24.0)] {
+                                        let active = if val == 14.0 {
+                                            mosaic_val < 0.5 || (mosaic_val - 14.0).abs() < 0.5
+                                        } else {
+                                            (mosaic_val - val).abs() < 0.5
+                                        };
+                                        let btn = if active { SoftButton::primary(label) } else { SoftButton::new(label) };
+                                        if ui.add(btn.small().min_size(egui::vec2(34.0, 24.0))).clicked() {
+                                            mosaic_val = val;
+                                        }
                                     }
                                 }
                                 if show_arrow {
@@ -2501,6 +3129,41 @@ impl ShotApp {
                                         arrow_val = ap + 3 * ah + if ad { 0 } else { 15 };
                                     }
                                 }
+                            });
+                        }
+                        if show_text_row {
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                if active_tool == Tool::Symbol || matches!(selected_ann.map(|a| &a.shape), Some(Shape::Symbol { .. })) {
+                                    ui.label(egui::RichText::new("符号").small().color(pal.muted));
+                                    for (label, val) in [("✓", 0u8), ("✗", 1), ("?", 2), ("!", 3), ("★", 4), ("→", 5)] {
+                                        let btn = if symbol_val == val { SoftButton::primary(label) } else { SoftButton::new(label) };
+                                        if ui.add(btn.small().min_size(egui::vec2(30.0, 24.0))).clicked() {
+                                            symbol_val = val;
+                                        }
+                                    }
+                                    ui.add_space(4.0);
+                                }
+                                let b = if bold_val { SoftButton::primary("B") } else { SoftButton::new("B") };
+                                if ui.add(b.small().min_size(egui::vec2(30.0, 24.0))).clicked() { bold_val = !bold_val; }
+                                let b = if italic_val { SoftButton::primary("I") } else { SoftButton::new("I") };
+                                if ui.add(b.small().min_size(egui::vec2(30.0, 24.0))).clicked() { italic_val = !italic_val; }
+                                let b = if underline_val { SoftButton::primary("U") } else { SoftButton::new("U") };
+                                if ui.add(b.small().min_size(egui::vec2(30.0, 24.0))).clicked() { underline_val = !underline_val; }
+                                let b = if strike_val { SoftButton::primary("S") } else { SoftButton::new("S") };
+                                if ui.add(b.small().min_size(egui::vec2(30.0, 24.0))).clicked() { strike_val = !strike_val; }
+                                ui.add_space(4.0);
+                                ui.label(egui::RichText::new("对齐").small().color(pal.muted));
+                                for (label, val) in [("左", 0u8), ("中", 1), ("右", 2)] {
+                                    let b = if align_val == val { SoftButton::primary(label) } else { SoftButton::new(label) };
+                                    if ui.add(b.small().min_size(egui::vec2(30.0, 24.0))).clicked() { align_val = val; }
+                                }
+                                let b = if bg_val { SoftButton::primary("底色") } else { SoftButton::new("底色") };
+                                if ui.add(b.small().min_size(egui::vec2(42.0, 24.0))).clicked() { bg_val = !bg_val; }
+                                let b = if stroke_val { SoftButton::primary("描边") } else { SoftButton::new("描边") };
+                                if ui.add(b.small().min_size(egui::vec2(42.0, 24.0))).clicked() { stroke_val = !stroke_val; }
                             });
                         }
                     });
@@ -2555,6 +3218,75 @@ impl ShotApp {
                 self.width = width;
             }
         }
+        if (radius_val - orig_radius).abs() > 0.01 {
+            if let Some(idx) = self.selected_ann {
+                if self.annotations.get(idx).is_some() {
+                    self.push_undo();
+                    self.annotations[idx].radius = radius_val;
+                }
+            } else {
+                self.radius = radius_val;
+            }
+        }
+        if (mosaic_val - orig_mosaic).abs() > 0.01 {
+            if let Some(idx) = self.selected_ann {
+                if self.annotations.get(idx).is_some() {
+                    self.push_undo();
+                    self.annotations[idx].mosaic_block = mosaic_val;
+                }
+            } else {
+                self.mosaic_block = mosaic_val;
+            }
+        }
+        if symbol_val != self.symbol_kind {
+            if let Some(idx) = self.selected_ann {
+                let is_symbol = matches!(
+                    self.annotations.get(idx).map(|a| &a.shape),
+                    Some(Shape::Symbol { .. })
+                );
+                if is_symbol {
+                    self.push_undo();
+                    if let Some(Shape::Symbol { kind, .. }) = self
+                        .annotations
+                        .get_mut(idx)
+                        .map(|a| &mut a.shape)
+                    {
+                        *kind = symbol_val;
+                    }
+                }
+            }
+            self.symbol_kind = symbol_val;
+        }
+        let text_changed = bold_val != orig_bold
+            || italic_val != orig_italic
+            || underline_val != orig_underline
+            || strike_val != orig_strike
+            || align_val != orig_align
+            || bg_val != orig_bg
+            || stroke_val != orig_stroke;
+        if text_changed {
+            if let Some(idx) = self.selected_ann {
+                if self.annotations.get(idx).is_some() {
+                    self.push_undo();
+                    if let Some(ann) = self.annotations.get_mut(idx) {
+                        ann.bold = bold_val;
+                        ann.italic = italic_val;
+                        ann.underline = underline_val;
+                        ann.strike = strike_val;
+                        ann.align = align_val;
+                        ann.text_bg = bg_val;
+                        ann.text_stroke = stroke_val;
+                    }
+                }
+            }
+            self.font_bold = bold_val;
+            self.font_italic = italic_val;
+            self.font_underline = underline_val;
+            self.font_strike = strike_val;
+            self.font_align = align_val;
+            self.text_bg = bg_val;
+            self.text_stroke = stroke_val;
+        }
         if let Some(tool) = clicked_tool {
             self.set_tool(tool);
         }
@@ -2567,6 +3299,9 @@ impl ShotApp {
             } else {
                 self.color = color;
             }
+            self.recent_colors.retain(|c| *c != color);
+            self.recent_colors.insert(0, color);
+            self.recent_colors.truncate(8);
         }
         if do_undo {
             self.undo();
@@ -2597,6 +3332,9 @@ impl ShotApp {
         }
         if do_cancel {
             ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+        if do_ocr && !self.ocr_busy {
+            self.start_ocr(ctx, screen);
         }
     }
 
@@ -2851,12 +3589,40 @@ impl eframe::App for ShotApp {
         let hwnd = self.hwnd_cache_or_frame(frame);
         self.hwnd_cache = hwnd;
         let screen = ui.max_rect().intersect(Rect::from_min_size(Pos2::ZERO, ui.max_rect().size()));
+        if screen.width() > 1.0 {
+            let (iw, _) = self.img.dimensions();
+            if iw > 0 {
+                self.view_scale = iw as f32 / screen.width();
+            }
+        }
+        if !self.placed_window && hwnd != 0 {
+            // 按物理像素把覆盖层精确铺满抓到的桌面范围（多显示器时为整个虚拟桌面）
+            let (iw, ih) = self.img.dimensions();
+            if iw > 4 && ih > 4 {
+                unsafe {
+                    let _ = SetWindowPos(
+                        HWND(hwnd as *mut core::ffi::c_void),
+                        None,
+                        self.origin.0,
+                        self.origin.1,
+                        iw as i32,
+                        ih as i32,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+                self.placed_window = true;
+                // 等 winit 应用新尺寸后再渲染/显示，避免首帧尺寸不匹配
+                ctx.request_repaint();
+                return;
+            }
+        }
         if self.first_frame {
             self.first_frame = false;
             ctx.send_viewport_cmd(ViewportCommand::Focus);
         }
 
         self.poll_export(&ctx, screen);
+        self.poll_ocr(&ctx);
         self.handle_keys(&ctx, screen);
         self.handle_pointer(ui, screen);
         self.update_smart_anim(&ctx, screen);
@@ -2870,28 +3636,72 @@ impl eframe::App for ShotApp {
         painter.rect_filled(screen, egui::CornerRadius::ZERO, Color32::BLACK);
         painter.image(self.tex.id(), screen, full_uv, Color32::WHITE);
         let current_cand = self.current_candidate(screen);
-        let bright_region = if self.frozen {
-            self.selection
+        // 计算需要点亮（保持原亮度）的区域与需要重新压暗的减选区域
+        let mut bright_regions: Vec<Rect> = Vec::new();
+        let mut dim_regions: Vec<Rect> = Vec::new();
+        if self.frozen {
+            for (r, add) in &self.region_ops {
+                if *add {
+                    bright_regions.push(*r);
+                } else {
+                    dim_regions.push(*r);
+                }
+            }
         } else if let Some(SelDrag::New { start }) = &self.sel_drag {
             let end = ui
                 .input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()))
                 .unwrap_or(*start);
-            Some(Rect::from_two_pos(*start, end).intersect(screen))
-        } else if let Some(sel) = self.selection {
-            Some(sel)
-        } else {
-            self.smart_anim
-        };
+            let preview = Rect::from_two_pos(*start, end).intersect(screen);
+            if let Some(add) = self.sel_region_mode {
+                for (r, is_add) in &self.region_ops {
+                    if *is_add {
+                        bright_regions.push(*r);
+                    } else {
+                        dim_regions.push(*r);
+                    }
+                }
+                if add {
+                    bright_regions.push(preview);
+                } else {
+                    dim_regions.push(preview);
+                }
+            } else {
+                bright_regions.push(preview);
+            }
+        } else if self.selection.is_some() {
+            if self.region_ops.is_empty() {
+                if let Some(sel) = self.selection {
+                    bright_regions.push(sel);
+                }
+            } else {
+                for (r, add) in &self.region_ops {
+                    if *add {
+                        bright_regions.push(*r);
+                    } else {
+                        dim_regions.push(*r);
+                    }
+                }
+            }
+        } else if let Some(anim) = self.smart_anim {
+            bright_regions.push(anim);
+        }
         // 冻结帧期间保持选区外压暗，避免导出读帧时整屏突然变亮闪一下
         painter.rect_filled(
             screen,
             egui::CornerRadius::ZERO,
             Color32::from_black_alpha(104),
         );
-        if let Some(region) = bright_region {
+        for region in &bright_regions {
             painter
-                .with_clip_rect(region)
+                .with_clip_rect(*region)
                 .image(self.tex.id(), screen, full_uv, Color32::WHITE);
+        }
+        for region in &dim_regions {
+            painter.rect_filled(
+                *region,
+                egui::CornerRadius::ZERO,
+                Color32::from_black_alpha(104),
+            );
         }
 
         // 标注（裁剪在选区内）
@@ -3104,6 +3914,7 @@ impl eframe::App for ShotApp {
         }
 
         self.draw_toast(&ctx, screen);
+        self.draw_ocr_panel(&ctx, screen);
 
         // 冻结帧后请求视口截图（复用当前渲染，包含标注）
         if let Some(_kind) = self.pending_export {
@@ -3421,6 +4232,41 @@ fn crop_screenshot(shot: &egui::ColorImage, screen: Rect, sel: Rect) -> RgbaImag
                 let [r, g, b, a] = px.to_array();
                 out.put_pixel(x, y, image::Rgba([r, g, b, a]));
             }
+        }
+    }
+    out
+}
+
+
+/// 多区域导出：按选区包围盒裁剪，并按 加选/减选 区域生成 alpha 遮罩（区域外透明）。
+fn crop_screenshot_regions(
+    shot: &egui::ColorImage,
+    screen: Rect,
+    sel: Rect,
+    region_ops: &[(Rect, bool)],
+) -> RgbaImage {
+    let mut out = crop_screenshot(shot, screen, sel);
+    if region_ops.iter().all(|(_, add)| *add) && region_ops.len() <= 1 {
+        return out;
+    }
+    let (iw, ih) = out.dimensions();
+    let sx = screen.width().max(1.0);
+    let sy = screen.height().max(1.0);
+    for (y, x) in (0..ih).zip(0..iw) {
+        let p = Pos2::new(
+            sel.left() + (x as f32 + 0.5) / iw as f32 * sel.width(),
+            sel.top() + (y as f32 + 0.5) / ih as f32 * sel.height(),
+        );
+        let _ = (sx, sy);
+        let mut inside = false;
+        for (r, add) in region_ops {
+            if r.contains(p) {
+                inside = *add;
+            }
+        }
+        if !inside {
+            let px = out.get_pixel_mut(x, y);
+            px[3] = 0;
         }
     }
     out

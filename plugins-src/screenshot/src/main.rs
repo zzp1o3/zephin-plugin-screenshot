@@ -5,6 +5,7 @@
 mod annot;
 mod audio;
 mod cursor;
+mod ocr;
 mod overlay;
 mod pin;
 mod recorder;
@@ -43,6 +44,14 @@ pub(crate) struct ShotConfig {
     pub smart_mode: String,
     #[serde(default = "default_scroll_interval")]
     pub scroll_interval_ms: u32,
+    #[serde(default = "default_ocr_model")]
+    pub ocr_model: String,
+    #[serde(default)]
+    pub shared_dir: String,
+}
+
+fn default_ocr_model() -> String {
+    "small".to_string()
 }
 
 fn default_smart_mode() -> String {
@@ -82,6 +91,8 @@ impl Default for ShotConfig {
             record_audio: "none".to_string(),
             smart_mode: "window_sub_element".to_string(),
             scroll_interval_ms: 380,
+            ocr_model: "small".to_string(),
+            shared_dir: String::new(),
         }
     }
 }
@@ -99,6 +110,8 @@ struct Settings {
     record_audio: String,
     smart_mode: String,
     scroll_interval_ms: u32,
+    ocr_model: String,
+    shared_dir: PathBuf,
 }
 
 impl Default for Settings {
@@ -115,6 +128,8 @@ impl Default for Settings {
             record_audio: "none".to_string(),
             smart_mode: "window_sub_element".to_string(),
             scroll_interval_ms: 380,
+            ocr_model: "small".to_string(),
+            shared_dir: PathBuf::from("shared"),
         }
     }
 }
@@ -167,6 +182,10 @@ impl Settings {
             .and_then(Value::as_u64)
             .unwrap_or(380)
             .clamp(120, 1000) as u32;
+        s.ocr_model = match v.get("ocr_model").and_then(Value::as_str) {
+            Some("tiny") => "tiny".to_string(),
+            _ => "small".to_string(),
+        };
         s
     }
 
@@ -192,6 +211,8 @@ impl Settings {
             record_audio: self.record_audio.clone(),
             smart_mode: self.smart_mode.clone(),
             scroll_interval_ms: self.scroll_interval_ms,
+            ocr_model: self.ocr_model.clone(),
+            shared_dir: self.shared_dir.display().to_string(),
         }
     }
 }
@@ -420,8 +441,14 @@ impl Drop for Runner {
 
 impl Runner {
     fn new() -> Self {
+        let mut settings = Settings::default();
+        if let Ok(dir) = std::env::var("ZEPHIN_SHARED_DIR") {
+            if !dir.trim().is_empty() {
+                settings.shared_dir = PathBuf::from(dir);
+            }
+        }
         Self {
-            settings: Settings::default(),
+            settings,
             children: Vec::new(),
             #[cfg(windows)]
             job: create_kill_job(),
@@ -492,6 +519,8 @@ impl Runner {
             "record_audio": cfg.record_audio,
             "smart_mode": cfg.smart_mode,
             "scroll_interval_ms": cfg.scroll_interval_ms,
+            "ocr_model": cfg.ocr_model,
+            "shared_dir": cfg.shared_dir,
         }))
         .map_err(|e| e.to_string())?;
         let mut cmd = Command::new(exe);
@@ -618,10 +647,17 @@ fn run_server() -> i32 {
                                 runner.settings.data_dir = PathBuf::from(dir);
                             }
                         }
+                        if let Some(shared) = params.get("shared_dir").and_then(Value::as_str) {
+                            if !shared.trim().is_empty() {
+                                runner.settings.shared_dir = PathBuf::from(shared);
+                            }
+                        }
                         if let Some(settings) = params.get("settings") {
                             let data_dir = runner.settings.data_dir.clone();
+                            let shared_dir = runner.settings.shared_dir.clone();
                             runner.settings = Settings::from_value(settings);
                             runner.settings.data_dir = data_dir;
+                            runner.settings.shared_dir = shared_dir;
                         }
                         if has_id {
                             respond_result(
@@ -649,8 +685,10 @@ fn run_server() -> i32 {
                     "settings_changed" => {
                         if let Some(settings) = params.get("settings") {
                             let data_dir = runner.settings.data_dir.clone();
+                            let shared_dir = runner.settings.shared_dir.clone();
                             runner.settings = Settings::from_value(settings);
                             runner.settings.data_dir = data_dir;
+                            runner.settings.shared_dir = shared_dir;
                         }
                         if has_id {
                             respond_result(&id, json!({ "ok": true }));
