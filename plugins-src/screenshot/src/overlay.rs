@@ -3539,9 +3539,6 @@ impl ShotApp {
             return;
         };
         let cropped = crop_screenshot_regions(&shot, screen, sel, &self.region_ops);
-        if kind != ExportKind::Ocr {
-            record_shot_history(&self.cfg, &cropped);
-        }
         self.pending_export = None;
         self.export_started = None;
         self.shot_result = None;
@@ -3583,16 +3580,21 @@ impl ShotApp {
         let error: Option<String> = match kind {
             ExportKind::Copy => match Self::copy_to_clipboard(&cropped) {
                 Ok(()) => {
-                    if self.cfg.auto_save {
-                        let _ = self.save_to_disk(&cropped);
-                    }
+                    // 自动保存时历史指向保存目录中的文件；否则记录一份历史副本
+                    let saved = if self.cfg.auto_save {
+                        self.save_to_disk(&cropped).ok()
+                    } else {
+                        None
+                    };
+                    record_shot_history(&self.cfg, &cropped, saved.as_deref());
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                     return;
                 }
                 Err(err) => Some(format!("复制失败：{err}")),
             },
             ExportKind::Save => match self.save_to_disk(&cropped) {
-                Ok(_path) => {
+                Ok(path) => {
+                    record_shot_history(&self.cfg, &cropped, Some(&path));
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                     return;
                 }
@@ -3600,6 +3602,7 @@ impl ShotApp {
             },
             ExportKind::Pin => match self.spawn_pin(&cropped, sel) {
                 Ok(()) => {
+                    record_shot_history(&self.cfg, &cropped, None);
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                     return;
                 }
@@ -5568,7 +5571,11 @@ fn crop_screenshot(shot: &egui::ColorImage, screen: Rect, sel: Rect) -> RgbaImag
 
 
 /// 记录截图历史：图片副本存到 `<data_dir>/history/shots/`，元数据追加到 `shots.json`。
-fn record_shot_history(cfg: &ShotConfig, img: &RgbaImage) {
+/// 记录一条截图历史。
+/// - 已保存到用户保存目录（`saved_path` 非空）：历史条目直接指向保存目录里的文件，不再复制副本；
+/// - 未保存（仅复制且未开自动保存 / 固定）：把图片存一份历史副本到 `<data_dir>/history/shots`，
+///   条目 `path` 指向该副本，`stored` 记录副本路径以便删除历史时一并清理。
+fn record_shot_history(cfg: &ShotConfig, img: &RgbaImage, saved_path: Option<&str>) {
     let dir = cfg.data_dir.trim();
     if dir.is_empty() {
         return;
@@ -5580,10 +5587,17 @@ fn record_shot_history(cfg: &ShotConfig, img: &RgbaImage) {
     }
     let now = chrono::Local::now();
     let id = now.format("%Y%m%d%H%M%S%3f").to_string();
-    let file = shots_dir.join(format!("shot_{id}.png"));
-    if img.save_with_format(&file, image::ImageFormat::Png).is_err() {
-        return;
-    }
+    let (path, stored) = match saved_path.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(p) => (p.to_string(), String::new()),
+        None => {
+            let file = shots_dir.join(format!("shot_{id}.png"));
+            if img.save_with_format(&file, image::ImageFormat::Png).is_err() {
+                return;
+            }
+            let p = file.display().to_string();
+            (p.clone(), p)
+        }
+    };
     let meta = base.join("shots.json");
     let mut arr: Vec<serde_json::Value> = std::fs::read_to_string(&meta)
         .ok()
@@ -5594,7 +5608,8 @@ fn record_shot_history(cfg: &ShotConfig, img: &RgbaImage) {
         0,
         serde_json::json!({
             "id": id,
-            "path": file.display().to_string(),
+            "path": path,
+            "stored": stored,
             "title": format!("截图_{}", now.format("%Y%m%d_%H%M%S")),
             "time": now.format("%Y-%m-%d %H:%M:%S").to_string(),
             "w": img.width(),

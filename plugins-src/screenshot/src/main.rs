@@ -630,11 +630,23 @@ fn history_list(settings: &Settings, shots: bool) -> Value {
                     subtitle = format!("{time} · {w}×{h}");
                 }
             }
+            // 是否只是历史副本（未保存到用户保存目录）：有 stored 字段则看它是否非空，
+            // 旧格式条目没有 stored 字段，path 本身就是历史副本。
+            let copy_only = match item.get("stored") {
+                Some(Value::String(s)) => !s.is_empty(),
+                Some(_) => true,
+                None => true,
+            };
+            let description = if shots && copy_only {
+                "未保存到保存目录（历史副本）".to_string()
+            } else {
+                path.to_string()
+            };
             Some(json!({
                 "id": id,
                 "title": title,
                 "subtitle": subtitle,
-                "description": path,
+                "description": description,
                 "status": if shots { "截图" } else { "录屏" },
                 "status_kind": "info",
                 "preview": if shots { path } else { "" },
@@ -690,7 +702,20 @@ fn history_action(settings: &Settings, shots: bool, args: &Value) -> Value {
             }
         }
         "delete" => {
-            let _ = std::fs::remove_file(&path);
+            // 仅清理历史副本（stored）；已保存到用户保存目录的文件只移除历史条目，不删除用户文件。
+            // 旧格式条目没有 stored 字段，path 本身就是历史副本，照旧删除。
+            match arr[pos].get("stored") {
+                Some(stored) => {
+                    if let Some(s) = stored.as_str() {
+                        if !s.is_empty() {
+                            let _ = std::fs::remove_file(s);
+                        }
+                    }
+                }
+                None => {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
             arr.remove(pos);
             let meta = history_meta_path(settings, shots);
             if let Some(parent) = meta.parent() {
