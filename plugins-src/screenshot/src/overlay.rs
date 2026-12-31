@@ -2095,12 +2095,19 @@ impl ShotApp {
                     .corner_radius(4)
                     .inner_margin(egui::Margin::symmetric(4, 2))
                     .show(ui, |ui| {
-                        let desired = (edit.font_size * edit.text.chars().count() as f32 + 32.0)
-                            .clamp(90.0, 560.0);
+                        let max_line = edit
+                            .text
+                            .lines()
+                            .map(|l| l.chars().count())
+                            .max()
+                            .unwrap_or(1);
+                        let desired = (edit.font_size * max_line as f32 + 32.0).clamp(90.0, 560.0);
+                        let rows = edit.text.lines().count().max(1);
                         let resp = ui.add(
-                            egui::TextEdit::singleline(&mut edit.text)
+                            egui::TextEdit::multiline(&mut edit.text)
                                 .frame(egui::Frame::NONE)
                                 .desired_width(desired)
+                                .desired_rows(rows)
                                 .font(FontId::proportional(edit.font_size.max(10.0)))
                                 .text_color(edit.color),
                         );
@@ -2114,7 +2121,10 @@ impl ShotApp {
                     });
             });
         self.edit_rect = area.response.rect;
-        if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+        let ctrl_enter = ctx.input(|i| {
+            i.modifiers.ctrl && i.key_pressed(egui::Key::Enter)
+        });
+        if ctrl_enter {
             commit = true;
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -2156,7 +2166,10 @@ impl ShotApp {
         let selected_ann = self.selected_ann.and_then(|i| self.annotations.get(i));
         let mut width = selected_ann.map(|a| a.width).unwrap_or(self.width);
         let orig_width = width;
+        let mut font_size = selected_ann.map(|a| a.font_size).unwrap_or(self.font_size);
+        let orig_font_size = font_size;
         let active_tool = self.tool;
+        let show_font_slider = matches!(active_tool, Tool::Text | Tool::Number);
         let active_color = selected_ann.map(|a| a.color).unwrap_or(self.color);
 
         let area = egui::Area::new(egui::Id::unique("zephin_shot_toolbar"))
@@ -2198,15 +2211,27 @@ impl ShotApp {
                                 }
                             }
                             ui.add_space(2.0);
-                            tilt_slider(
-                                ui,
-                                "zephin_shot_width",
-                                &mut width,
-                                1.0..=20.0,
-                                1.0,
-                                108.0,
-                                "px",
-                            );
+                            if show_font_slider {
+                                tilt_slider(
+                                    ui,
+                                    "zephin_shot_font_size",
+                                    &mut font_size,
+                                    12.0..=72.0,
+                                    2.0,
+                                    108.0,
+                                    "px",
+                                );
+                            } else {
+                                tilt_slider(
+                                    ui,
+                                    "zephin_shot_width",
+                                    &mut width,
+                                    1.0..=20.0,
+                                    1.0,
+                                    108.0,
+                                    "px",
+                                );
+                            }
                             ui.add_space(2.0);
                             if ui
                                 .add(SoftButton::new("撤销").small().min_size(egui::vec2(46.0, 28.0)))
@@ -2287,8 +2312,19 @@ impl ShotApp {
                     });
             });
         self.toolbar_rect = area.response.rect;
+        if show_font_slider && (font_size - orig_font_size).abs() > 0.01 {
+            font_size = font_size.clamp(12.0, 72.0);
+            if let Some(idx) = self.selected_ann {
+                if self.annotations.get(idx).is_some() {
+                    self.push_undo();
+                    self.annotations[idx].font_size = font_size;
+                }
+            } else {
+                self.font_size = font_size;
+            }
+        }
         let width = width.clamp(1.0, 20.0);
-        if (width - orig_width).abs() > 0.01 {
+        if !show_font_slider && (width - orig_width).abs() > 0.01 {
             if let Some(idx) = self.selected_ann {
                 if self.annotations.get(idx).is_some() {
                     self.push_undo();
