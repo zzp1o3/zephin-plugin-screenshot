@@ -1324,6 +1324,52 @@ impl ShotApp {
             }
             return;
         }
+        // 方向键微调选中元素：1px，Shift+方向键 10px（拖手柄时的精确补充）
+        if let Some(idx) = self.selected_ann {
+            if idx < self.annotations.len() {
+                let step = if shift { 10.0 } else { 1.0 };
+                let mut d = egui::vec2(0.0, 0.0);
+                if pressed(egui::Key::ArrowLeft) {
+                    d.x -= step;
+                }
+                if pressed(egui::Key::ArrowRight) {
+                    d.x += step;
+                }
+                if pressed(egui::Key::ArrowUp) {
+                    d.y -= step;
+                }
+                if pressed(egui::Key::ArrowDown) {
+                    d.y += step;
+                }
+                if d != egui::vec2(0.0, 0.0) {
+                    let painter = ctx.layer_painter(egui::LayerId::new(
+                        egui::Order::Background,
+                        egui::Id::new("zephin_nudge_measure"),
+                    ));
+                    let bounds = self.annotations[idx].bounds(&painter);
+                    let mut delta = d;
+                    if let Some(sel) = self.selection {
+                        if bounds.left() + delta.x < sel.left() {
+                            delta.x = sel.left() - bounds.left();
+                        }
+                        if bounds.right() + delta.x > sel.right() {
+                            delta.x = sel.right() - bounds.right();
+                        }
+                        if bounds.top() + delta.y < sel.top() {
+                            delta.y = sel.top() - bounds.top();
+                        }
+                        if bounds.bottom() + delta.y > sel.bottom() {
+                            delta.y = sel.bottom() - bounds.bottom();
+                        }
+                    }
+                    if delta != egui::vec2(0.0, 0.0) {
+                        self.push_undo();
+                        self.annotations[idx].translate(delta);
+                    }
+                    return;
+                }
+            }
+        }
         if pressed(egui::Key::Enter) {
             if self.selection.is_some() {
                 self.begin_export(ExportKind::Copy, ctx);
@@ -1528,16 +1574,46 @@ impl ShotApp {
                 CursorIcon::Crosshair
             } else if self.tool == Tool::Move {
                 if let (Some(sel), Some(p)) = (self.selection, pos) {
-                    match hit_handle(sel, p, 7.0) {
-                        Some(Handle::TL | Handle::BR) => CursorIcon::ResizeNwSe,
-                        Some(Handle::TR | Handle::BL) => CursorIcon::ResizeNeSw,
-                        Some(Handle::L | Handle::R) => CursorIcon::ResizeHorizontal,
-                        Some(Handle::T | Handle::B) => CursorIcon::ResizeVertical,
-                        None if sel.contains(p) => CursorIcon::Move,
-                        None => CursorIcon::Default,
+                    // 1) 已选元素的 8 向手柄：对应方向的缩放光标
+                    let ann_handle_cursor = self.selected_ann.and_then(|idx| {
+                        let ann = self.annotations.get(idx)?;
+                        let b = ann.bounds(&ui.painter().clone());
+                        hit_ann_handle(b, p, 8.0).map(|h| match h {
+                            AnnHandle::TL | AnnHandle::BR => CursorIcon::ResizeNwSe,
+                            AnnHandle::TR | AnnHandle::BL => CursorIcon::ResizeNeSw,
+                            AnnHandle::L | AnnHandle::R => CursorIcon::ResizeHorizontal,
+                            AnnHandle::T | AnnHandle::B => CursorIcon::ResizeVertical,
+                        })
+                    });
+                    if let Some(c) = ann_handle_cursor {
+                        c
+                    } else if self.selected_ann.is_some_and(|idx| {
+                        self.annotations
+                            .get(idx)
+                            .is_some_and(|ann| ann.hit_test(p, &ui.painter().clone()))
+                    }) {
+                        // 2) 悬停在已选元素本体上：移动光标
+                        CursorIcon::Move
+                    } else if self.selected_ann.is_none()
+                        && self.annotations.iter().rev().any(|ann| {
+                            sel.contains(p) && ann.hit_test(p, &ui.painter().clone())
+                        })
+                    {
+                        // 3) 未选中但悬停在任意标注元素上：提示可拖动
+                        CursorIcon::Move
+                    } else {
+                        // 4) 选区手柄 / 选区内部 / 空白
+                        match hit_handle(sel, p, 7.0) {
+                            Some(Handle::TL | Handle::BR) => CursorIcon::ResizeNwSe,
+                            Some(Handle::TR | Handle::BL) => CursorIcon::ResizeNeSw,
+                            Some(Handle::L | Handle::R) => CursorIcon::ResizeHorizontal,
+                            Some(Handle::T | Handle::B) => CursorIcon::ResizeVertical,
+                            None if sel.contains(p) => CursorIcon::Move,
+                            None => CursorIcon::Default,
+                        }
                     }
                 } else {
-                    CursorIcon::Crosshair
+                    CursorIcon::Default
                 }
             } else if self.selection.map(|s| s.contains(pos.unwrap_or(Pos2::ZERO))).unwrap_or(false)
             {
