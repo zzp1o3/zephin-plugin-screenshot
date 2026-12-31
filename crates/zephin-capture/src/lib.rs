@@ -240,6 +240,14 @@ pub fn capture_monitor_under_cursor() -> Result<CapturedMonitor, String> {
     unsafe {
         let mut pt = POINT::default();
         GetCursorPos(&mut pt).map_err(|e| format!("GetCursorPos: {e}"))?;
+        capture_monitor_at_point(pt.x, pt.y)
+    }
+}
+
+/// 抓取指定屏幕坐标所在显示器的一帧画面（物理像素、RGBA）。
+pub fn capture_monitor_at_point(x: i32, y: i32) -> Result<CapturedMonitor, String> {
+    unsafe {
+        let pt = POINT { x, y };
         let hmonitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
         if hmonitor.is_invalid() {
             return Err("未找到光标所在显示器".to_string());
@@ -620,16 +628,22 @@ impl WarmCapture {
         unsafe {
             let mut pt = POINT::default();
             GetCursorPos(&mut pt).map_err(|e| format!("GetCursorPos: {e}"))?;
-            let m = self
-                .monitors
-                .iter()
-                .find(|m| {
-                    pt.x >= m.origin.0
-                        && pt.x < m.origin.0 + m.width as i32
-                        && pt.y >= m.origin.1
-                        && pt.y < m.origin.1 + m.height as i32
-                })
-                .ok_or_else(|| "光标不在已预热的显示器内".to_string())?;
+            self.capture_at_point(pt.x, pt.y)
+        }
+    }
+
+    /// 抓取指定屏幕坐标所在显示器的当前画面（物理像素、RGBA）。
+    pub fn capture_at_point(&self, x: i32, y: i32) -> Result<CapturedMonitor, String> {
+        let m = self
+            .monitors
+            .iter()
+            .find(|m| {
+                x >= m.origin.0
+                    && x < m.origin.0 + m.width as i32
+                    && y >= m.origin.1
+                    && y < m.origin.1 + m.height as i32
+            })
+            .ok_or_else(|| "指定坐标不在已预热的显示器内".to_string())?;
             let (resp_tx, resp_rx) = mpsc::sync_channel(1);
             m.req
                 .send(resp_tx)
@@ -640,13 +654,12 @@ impl WarmCapture {
             if rgba.len() != m.width as usize * m.height as usize * 4 {
                 return Err("WGC 输出尺寸不匹配".to_string());
             }
-            Ok(CapturedMonitor {
-                origin: m.origin,
-                scale: m.scale,
-                width: m.width,
-                height: m.height,
-                rgba,
-            })
-        }
+        Ok(CapturedMonitor {
+            origin: m.origin,
+            scale: m.scale,
+            width: m.width,
+            height: m.height,
+            rgba,
+        })
     }
 }
