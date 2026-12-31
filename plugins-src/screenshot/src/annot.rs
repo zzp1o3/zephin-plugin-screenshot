@@ -103,8 +103,10 @@ pub struct Annotation {
     pub dash: u8,
     /// 矩形/椭圆是否填充
     pub filled: bool,
-    /// 箭头样式：0 常规、1 双向、2 曲线、3 曲线双向、4 折线、5 折线双向、6 开放箭头、7 开放双向
+    /// 箭头样式编码：path(0 直线/1 曲线/2 折线) + 3*head(0..4) + 15*双向
     pub arrow_kind: u8,
+    /// 曲线箭头的弯曲系数（控制点相对 a→b 中点的垂直偏移，占长度的比例）
+    pub arrow_bend: f32,
 }
 
 /// 箭头样式编码：path(0 直线/1 曲线/2 折线) + 3*head(0 实心/1 开放/2 空心/3 圆点/4 锥形) + 15*双向
@@ -152,13 +154,13 @@ fn trim_start(pts: &mut Vec<Pos2>, dist: f32) {
     pts.reverse();
 }
 
-fn build_arrow(kind: u8, a: Pos2, b: Pos2, width: f32) -> ArrowGeom {
+fn build_arrow(kind: u8, a: Pos2, b: Pos2, width: f32, bend: f32) -> ArrowGeom {
     let (path_kind, head_style, double) = arrow_parts(kind);
     let mut path = match path_kind {
         1 => {
             let delta = b - a;
             let len = delta.length().max(1.0);
-            let perp = egui::vec2(-delta.y, delta.x) / len * (len * 0.22);
+            let perp = egui::vec2(-delta.y, delta.x) / len * (len * bend);
             let ctrl = Pos2::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5) + perp;
             let mut pts = Vec::with_capacity(21);
             for i in 0..=20 {
@@ -335,7 +337,7 @@ impl Annotation {
             | Shape::Highlight { a, b }
             | Shape::Mosaic { a, b } => Rect::from_two_pos(*a, *b).expand(pad),
             Shape::Arrow { a, b } => {
-                let geom = build_arrow(self.arrow_kind, *a, *b, self.width);
+                let geom = build_arrow(self.arrow_kind, *a, *b, self.width, self.arrow_bend);
                 let mut r = Rect::NOTHING;
                 for p in geom.path.iter().copied().chain(geom.heads.iter().map(|h| h.0)) {
                     r = r.union(Rect::from_pos(p));
@@ -435,6 +437,50 @@ impl Annotation {
         }
     }
 
+    /// 箭头曲线（贝塞尔）控制点；仅曲线路径返回 (a, b, ctrl)。
+    pub fn arrow_control(&self) -> Option<(Pos2, Pos2, Pos2)> {
+        match &self.shape {
+            Shape::Arrow { a, b } => {
+                let (path_kind, _, _) = arrow_parts(self.arrow_kind);
+                if path_kind != 1 {
+                    return None;
+                }
+                let delta = *b - *a;
+                let len = delta.length().max(1.0);
+                let perp = egui::vec2(-delta.y, delta.x) / len * (len * self.arrow_bend);
+                let ctrl = Pos2::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5) + perp;
+                Some((*a, *b, ctrl))
+            }
+            _ => None,
+        }
+    }
+
+    /// 直接拖动箭头/直线端点（不经过包围框缩放）。
+    pub fn move_endpoint(&mut self, is_start: bool, p: Pos2) {
+        match &mut self.shape {
+            Shape::Arrow { a, b } | Shape::Line { a, b } => {
+                if is_start {
+                    *a = p;
+                } else {
+                    *b = p;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 拖动曲线箭头控制点：按指针到 a→b 中点的垂直投影更新弯曲系数。
+    pub fn set_arrow_bend_from_point(&mut self, p: Pos2) {
+        if let Shape::Arrow { a, b } = &self.shape {
+            let ab = *b - *a;
+            let len = ab.length().max(1.0);
+            let mid = Pos2::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+            let perp = egui::vec2(-ab.y, ab.x) / len;
+            let bend = ((p - mid).dot(perp) / len).clamp(-1.2, 1.2);
+            self.arrow_bend = bend;
+        }
+    }
+
     /// 统一的精确命中测试：以元素的实际可见几何为准。
     /// - 线性/描边元素（矩形、椭圆、箭头、直线、画笔）：只有指针靠近实际线条才命中，空心内部不命中；
     /// - 填充元素（高亮、马赛克）：命中其覆盖区域；
@@ -467,7 +513,7 @@ impl Annotation {
                 near_polyline(pos, &pts, tol)
             }
             Shape::Arrow { a, b } => {
-                let geom = build_arrow(self.arrow_kind, *a, *b, self.width);
+                let geom = build_arrow(self.arrow_kind, *a, *b, self.width, self.arrow_bend);
                 let tol = if geom.head_style == 4 { tol.max(self.width * 1.2) } else { tol };
                 if near_polyline(pos, &geom.path, tol) {
                     return true;
@@ -541,7 +587,7 @@ impl Annotation {
                 paint_path(painter, &pts, self.color, self.width, self.dash, true);
             }
             Shape::Arrow { a, b } => {
-                let geom = build_arrow(self.arrow_kind, *a, *b, self.width);
+                let geom = build_arrow(self.arrow_kind, *a, *b, self.width, self.arrow_bend);
                 if geom.path.len() < 2 {
                     return;
                 }

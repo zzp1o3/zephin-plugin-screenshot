@@ -268,6 +268,35 @@ enum AnnHandle {
     L,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum NodeKind {
+    Start,
+    End,
+    Ctrl,
+}
+fn is_node_edited(ann: &Annotation) -> bool {
+    matches!(ann.shape, Shape::Arrow { .. } | Shape::Line { .. })
+}
+fn node_handles(ann: &Annotation) -> Vec<(NodeKind, Pos2)> {
+    match &ann.shape {
+        Shape::Arrow { a, b } => {
+            let mut v = vec![(NodeKind::Start, *a), (NodeKind::End, *b)];
+            if let Some((_, _, ctrl)) = ann.arrow_control() {
+                v.push((NodeKind::Ctrl, ctrl));
+            }
+            v
+        }
+        Shape::Line { a, b } => vec![(NodeKind::Start, *a), (NodeKind::End, *b)],
+        _ => Vec::new(),
+    }
+}
+fn hit_node_handle(ann: &Annotation, pos: Pos2, radius: f32) -> Option<NodeKind> {
+    node_handles(ann)
+        .into_iter()
+        .find(|(_, p)| (*p - pos).length() <= radius + 2.0)
+        .map(|(k, _)| k)
+}
+
 /// 标注元素编辑手柄：4 个角 + 4 条边中点（8 个）。
 fn hit_ann_handle(rect: Rect, pos: Pos2, radius: f32) -> Option<AnnHandle> {
     let pts = [
@@ -396,6 +425,8 @@ struct ShotApp {
     ann_drag: Option<(usize, Pos2)>,
     /// 正在通过 8 向手柄缩放标注： (元素索引, 手柄, 原始外接框, 起始指针, 原始标注副本)
     ann_resize: Option<(usize, AnnHandle, Rect, Pos2, Annotation)>,
+    /// 正在拖拽箭头/直线节点：(元素索引, 节点, 原始标注副本)
+    ann_node: Option<(usize, NodeKind, Annotation)>,
     undo_stack: Vec<Vec<Annotation>>,
     redo_stack: Vec<Vec<Annotation>>,
     drawing: Option<Drawing>,
@@ -484,6 +515,7 @@ impl ShotApp {
             selected_ann: None,
             ann_drag: None,
             ann_resize: None,
+            ann_node: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             drawing: None,
@@ -677,6 +709,7 @@ impl ShotApp {
             dash: self.dash_style,
             filled: self.filled,
             arrow_kind: self.arrow_kind,
+            arrow_bend: 0.22,
         })
     }
 
@@ -724,6 +757,7 @@ impl ShotApp {
             dash: 0,
             filled: false,
             arrow_kind: 0,
+            arrow_bend: 0.22,
         });
     }
 
@@ -1313,7 +1347,9 @@ impl ShotApp {
             return;
         }
         if pressed(egui::Key::Escape) {
-            if self.ann_resize.is_some() {
+            if self.ann_node.is_some() {
+                self.ann_node = None;
+            } else if self.ann_resize.is_some() {
                 self.ann_resize = None;
             } else if self.ann_drag.is_some() {
                 self.ann_drag = None;
@@ -1628,9 +1664,12 @@ impl ShotApp {
                 CursorIcon::Crosshair
             } else if self.tool == Tool::Move {
                 if let (Some(sel), Some(p)) = (self.selection, pos) {
-                    // 1) 已选元素的 8 向手柄：对应方向的缩放光标
+                    // 1) 已选元素：线/箭头优先节点手柄，其余用 8 向缩放手柄
                     let ann_handle_cursor = self.selected_ann.and_then(|idx| {
                         let ann = self.annotations.get(idx)?;
+                        if is_node_edited(ann) {
+                            return hit_node_handle(ann, p, 8.0).map(|_| CursorIcon::Move);
+                        }
                         let b = ann.bounds(&ui.painter().clone());
                         hit_ann_handle(b, p, 8.0).map(|h| match h {
                             AnnHandle::TL | AnnHandle::BR => CursorIcon::ResizeNwSe,
@@ -1689,10 +1728,29 @@ impl ShotApp {
                         let painter = ui.painter().clone();
                         // 先检测已选元素的 8 向编辑手柄
                         if let Some(idx) = self.selected_ann {
-                            let hit = self.annotations.get(idx).and_then(|ann| {
-                                let b = ann.bounds(&painter);
-                                hit_ann_handle(b, p, 7.0).map(|h| (h, b, ann.clone()))
+                            let node_hit = self.annotations.get(idx).and_then(|ann| {
+                                if !is_node_edited(ann) {
+                                    return None;
+                                }
+                                hit_node_handle(ann, p, 8.0).map(|k| (k, ann.clone()))
                             });
+                            if let Some((kind, original)) = node_hit {
+                                self.push_undo();
+                                self.sel_drag = None;
+                                self.ann_drag = None;
+                                self.ann_resize = None;
+                                self.ann_node = Some((idx, kind, original));
+                                return;
+                            }
+                            let is_node = self.annotations.get(idx).is_some_and(is_node_edited);
+                            let hit = if is_node {
+                                None
+                            } else {
+                                self.annotations.get(idx).and_then(|ann| {
+                                    let b = ann.bounds(&painter);
+                                    hit_ann_handle(b, p, 7.0).map(|h| (h, b, ann.clone()))
+                                })
+                            };
                             if let Some((h, b, original)) = hit {
                                 self.push_undo();
                                 self.sel_drag = None;
@@ -1757,6 +1815,7 @@ impl ShotApp {
                                     dash: 0,
                                     filled: false,
                                     arrow_kind: 0,
+                                    arrow_bend: 0.22,
                                 });
                             }
                             Tool::Eraser => {
@@ -1804,6 +1863,26 @@ impl ShotApp {
 
         if down {
             if let Some(p) = pos {
+                let node_state = self.ann_node.as_ref().map(|(i, k, a)| (*i, *k, a.clone()));
+                if let Some((idx, kind, orig_ann)) = node_state {
+                    if idx < self.annotations.len() {
+                        let target = self
+                            .selection
+                            .map(|sel| Pos2::new(p.x.clamp(sel.left(), sel.right()), p.y.clamp(sel.top(), sel.bottom())))
+                            .unwrap_or(p);
+                        let mut updated = orig_ann;
+                        match kind {
+                            NodeKind::Start => updated.move_endpoint(true, target),
+                            NodeKind::End => updated.move_endpoint(false, target),
+                            NodeKind::Ctrl => updated.set_arrow_bend_from_point(target),
+                        }
+                        self.annotations[idx] = updated;
+                        ui.ctx().request_repaint();
+                    } else {
+                        self.ann_node = None;
+                    }
+                    return;
+                }
                 let resize_state = self
                     .ann_resize
                     .as_ref()
@@ -1972,6 +2051,7 @@ impl ShotApp {
         if released {
             self.ann_drag = None;
             self.ann_resize = None;
+            self.ann_node = None;
             self.snap_guides.clear();
             if let Some(drag) = self.sel_drag.take() {
                 if let SelDrag::New { start } = drag {
@@ -2824,28 +2904,41 @@ impl eframe::App for ShotApp {
             if !self.frozen {
                 if let Some(idx) = self.selected_ann {
                     if let Some(ann) = self.annotations.get(idx) {
-                        let b = ann.bounds(&painter).expand(4.0).intersect(sel);
-                        if b.width() > 1.0 && b.height() > 1.0 {
-                            dashed_rect_stroke(&painter, b, PREVIEW_DASH_COLOR, 2.0, 7.0, 5.0);
-                            let hs = [
-                                b.left_top(),
-                                Pos2::new(b.center().x, b.top()),
-                                b.right_top(),
-                                Pos2::new(b.right(), b.center().y),
-                                b.right_bottom(),
-                                Pos2::new(b.center().x, b.bottom()),
-                                b.left_bottom(),
-                                Pos2::new(b.left(), b.center().y),
-                            ];
-                            for hp in hs {
-                                let hr = Rect::from_center_size(hp, egui::vec2(9.0, 9.0));
-                                painter.rect_filled(hr, egui::CornerRadius::same(1), Color32::WHITE);
-                                painter.rect_stroke(
-                                    hr,
-                                    egui::CornerRadius::same(1),
-                                    Stroke::new(1.6, PREVIEW_DASH_COLOR),
-                                    StrokeKind::Inside,
-                                );
+                        if is_node_edited(ann) {
+                            for (kind, hp) in node_handles(ann) {
+                                if kind == NodeKind::Ctrl {
+                                    painter.circle_filled(hp, 5.5, Color32::WHITE);
+                                    painter.circle_stroke(hp, 5.5, Stroke::new(2.0, PREVIEW_DASH_COLOR));
+                                } else {
+                                    let hr = Rect::from_center_size(hp, egui::vec2(10.0, 10.0));
+                                    painter.rect_filled(hr, egui::CornerRadius::same(1), Color32::WHITE);
+                                    painter.rect_stroke(hr, egui::CornerRadius::same(1), Stroke::new(1.8, PREVIEW_DASH_COLOR), StrokeKind::Inside);
+                                }
+                            }
+                        } else {
+                            let b = ann.bounds(&painter).expand(4.0).intersect(sel);
+                            if b.width() > 1.0 && b.height() > 1.0 {
+                                dashed_rect_stroke(&painter, b, PREVIEW_DASH_COLOR, 2.0, 7.0, 5.0);
+                                let hs = [
+                                    b.left_top(),
+                                    Pos2::new(b.center().x, b.top()),
+                                    b.right_top(),
+                                    Pos2::new(b.right(), b.center().y),
+                                    b.right_bottom(),
+                                    Pos2::new(b.center().x, b.bottom()),
+                                    b.left_bottom(),
+                                    Pos2::new(b.left(), b.center().y),
+                                ];
+                                for hp in hs {
+                                    let hr = Rect::from_center_size(hp, egui::vec2(9.0, 9.0));
+                                    painter.rect_filled(hr, egui::CornerRadius::same(1), Color32::WHITE);
+                                    painter.rect_stroke(
+                                        hr,
+                                        egui::CornerRadius::same(1),
+                                        Stroke::new(1.6, PREVIEW_DASH_COLOR),
+                                        StrokeKind::Inside,
+                                    );
+                                }
                             }
                         }
                     }
