@@ -357,6 +357,10 @@ struct ShotApp {
     width: f32,
     font_size: f32,
     annotations: Vec<Annotation>,
+    /// 当前选中的标注元素（Move 工具点击元素线条/区域选中）
+    selected_ann: Option<usize>,
+    /// 正在拖动标注： (元素索引, 上一次指针位置)
+    ann_drag: Option<(usize, Pos2)>,
     undo_stack: Vec<Vec<Annotation>>,
     redo_stack: Vec<Vec<Annotation>>,
     drawing: Option<Drawing>,
@@ -439,6 +443,8 @@ impl ShotApp {
             width: 4.0,
             font_size: 22.0,
             annotations: Vec::new(),
+            selected_ann: None,
+            ann_drag: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             drawing: None,
@@ -465,6 +471,8 @@ impl ShotApp {
     }
 
     fn undo(&mut self) {
+        self.selected_ann = None;
+        self.ann_drag = None;
         if let Some(prev) = self.undo_stack.pop() {
             let cur = std::mem::replace(&mut self.annotations, prev);
             self.redo_stack.push(cur);
@@ -472,6 +480,8 @@ impl ShotApp {
     }
 
     fn redo(&mut self) {
+        self.selected_ann = None;
+        self.ann_drag = None;
         if let Some(next) = self.redo_stack.pop() {
             let cur = std::mem::replace(&mut self.annotations, next);
             self.undo_stack.push(cur);
@@ -481,6 +491,10 @@ impl ShotApp {
     fn set_tool(&mut self, tool: Tool) {
         if self.tool == Tool::Text && tool != Tool::Text {
             self.commit_text();
+        }
+        if tool != Tool::Move {
+            self.selected_ann = None;
+            self.ann_drag = None;
         }
         self.tool = tool;
     }
@@ -493,6 +507,8 @@ impl ShotApp {
         self.smart_index = 0;
         self.smart_anim = None;
         self.annotations.clear();
+        self.selected_ann = None;
+        self.ann_drag = None;
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.drawing = None;
@@ -684,6 +700,7 @@ impl ShotApp {
         if let Some(i) = self.eraser_target(pos, painter) {
             self.push_undo();
             self.annotations.remove(i);
+            self.selected_ann = None;
         }
     }
 
@@ -1248,11 +1265,25 @@ impl ShotApp {
             return;
         }
         if pressed(egui::Key::Escape) {
-            if self.sel_drag.is_some() || self.drawing.is_some() {
+            if self.ann_drag.is_some() {
+                self.ann_drag = None;
+            } else if self.sel_drag.is_some() || self.drawing.is_some() {
                 self.sel_drag = None;
                 self.drawing = None;
+            } else if self.selected_ann.is_some() {
+                self.selected_ann = None;
             } else {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+            return;
+        }
+        if pressed(egui::Key::Delete) || pressed(egui::Key::Backspace) {
+            if let Some(i) = self.selected_ann.take() {
+                if i < self.annotations.len() {
+                    self.push_undo();
+                    self.annotations.remove(i);
+                    self.ann_drag = None;
+                }
             }
             return;
         }
@@ -1488,6 +1519,27 @@ impl ShotApp {
             if let Some(p) = pos {
                 if let Some(sel) = self.selection {
                     if self.tool == Tool::Move {
+                        // 先命中已有标注（按实际线条/可见区域），命中则选中并准备拖动
+                        let painter = ui.painter().clone();
+                        if sel.contains(p) {
+                            if let Some(idx) = self
+                                .annotations
+                                .iter()
+                                .enumerate()
+                                .rev()
+                                .find(|(_, ann)| ann.hit_test(p, &painter))
+                                .map(|(i, _)| i)
+                            {
+                                self.selected_ann = Some(idx);
+                                self.press_candidate = None;
+                                self.snap_guides.clear();
+                                self.sel_drag = None;
+                                self.push_undo();
+                                self.ann_drag = Some((idx, p));
+                                return;
+                            }
+                        }
+                        self.selected_ann = None;
                         if let Some(handle) = hit_handle(sel, p, 7.0) {
                             self.record_window = None;
                             self.rebuild_snap_edges(screen);
@@ -1568,6 +1620,43 @@ impl ShotApp {
 
         if down {
             if let Some(p) = pos {
+                if let Some((idx, last)) = self.ann_drag {
+                    if idx < self.annotations.len() {
+                        let delta = p - last;
+                        if delta.length() > 0.0 {
+                            if let Some(sel) = self.selection {
+                                let b = {
+                                    let painter = ui.painter().clone();
+                                    let mut ann = self.annotations[idx].clone();
+                                    ann.translate(delta);
+                                    ann.bounds(&painter)
+                                };
+                                let dx = if b.left() < sel.left() {
+                                    sel.left() - b.left()
+                                } else if b.right() > sel.right() {
+                                    sel.right() - b.right()
+                                } else {
+                                    0.0
+                                };
+                                let dy = if b.top() < sel.top() {
+                                    sel.top() - b.top()
+                                } else if b.bottom() > sel.bottom() {
+                                    sel.bottom() - b.bottom()
+                                } else {
+                                    0.0
+                                };
+                                self.annotations[idx].translate(egui::vec2(dx, dy));
+                            } else {
+                                self.annotations[idx].translate(delta);
+                            }
+                            ui.ctx().request_repaint();
+                        }
+                        self.ann_drag = Some((idx, p));
+                    } else {
+                        self.ann_drag = None;
+                    }
+                    return;
+                }
                 let alt = ui.input(|i| i.modifiers.alt);
                 let snapping = matches!(
                     self.sel_drag,
@@ -1647,6 +1736,7 @@ impl ShotApp {
         }
 
         if released {
+            self.ann_drag = None;
             self.snap_guides.clear();
             if let Some(drag) = self.sel_drag.take() {
                 if let SelDrag::New { start } = drag {
@@ -2314,6 +2404,15 @@ impl eframe::App for ShotApp {
             let clip = painter.with_clip_rect(sel);
             for ann in &self.annotations {
                 ann.paint(&clip, &self.img, screen);
+            }
+            // 选中的标注元素：蓝色虚线框（与预警式预览统一风格，不填充）
+            if let Some(idx) = self.selected_ann {
+                if let Some(ann) = self.annotations.get(idx) {
+                    let b = ann.bounds(&painter).expand(5.0).intersect(sel);
+                    if b.width() > 1.0 && b.height() > 1.0 {
+                        dashed_rect_stroke(&painter, b, PREVIEW_DASH_COLOR, 2.0, 7.0, 5.0);
+                    }
+                }
             }
             if let Some(d) = &self.drawing {
                 if let Some(ann) = self.preview_annotation(d) {

@@ -141,6 +141,29 @@ impl Annotation {
         }
     }
 
+    /// 平移整个元素（用于选择工具拖动移动）。
+    pub fn translate(&mut self, delta: egui::Vec2) {
+        match &mut self.shape {
+            Shape::Rect { a, b }
+            | Shape::Ellipse { a, b }
+            | Shape::Arrow { a, b }
+            | Shape::Line { a, b }
+            | Shape::Highlight { a, b }
+            | Shape::Mosaic { a, b } => {
+                *a += delta;
+                *b += delta;
+            }
+            Shape::Pen { points } => {
+                for p in points.iter_mut() {
+                    *p += delta;
+                }
+            }
+            Shape::Text { pos, .. } | Shape::Number { pos, .. } => {
+                *pos += delta;
+            }
+        }
+    }
+
     /// 统一的精确命中测试：以元素的实际可见几何为准。
     /// - 线性/描边元素（矩形、椭圆、箭头、直线、画笔）：只有指针靠近实际线条才命中，空心内部不命中；
     /// - 填充元素（高亮、马赛克）：命中其覆盖区域；
