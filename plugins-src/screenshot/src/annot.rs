@@ -99,6 +99,77 @@ pub struct Annotation {
     pub color: Color32,
     pub width: f32,
     pub font_size: f32,
+    /// 线型：0 实线、1 虚线、2 点线
+    pub dash: u8,
+    /// 矩形/椭圆是否填充
+    pub filled: bool,
+    /// 箭头样式：0 常规、1 双向、2 曲线、3 曲线双向、4 折线、5 折线双向、6 开放箭头、7 开放双向
+    pub arrow_kind: u8,
+}
+
+/// 计算箭头路径点、是否有起止箭头、是否开放箭头头。
+fn arrow_geometry(kind: u8, a: Pos2, b: Pos2) -> (Vec<Pos2>, bool, bool, bool) {
+    let double = matches!(kind, 1 | 3 | 5 | 7);
+    let open = matches!(kind, 6 | 7);
+    let pts = if matches!(kind, 2 | 3) {
+        let delta = b - a;
+        let len = delta.length().max(1.0);
+        let perp = egui::vec2(-delta.y, delta.x) / len * (len * 0.22);
+        let ctrl = Pos2::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5) + perp;
+        let mut pts = Vec::with_capacity(21);
+        for i in 0..=20 {
+            let t = i as f32 / 20.0;
+            let mt = 1.0 - t;
+            pts.push(Pos2::new(
+                mt * mt * a.x + 2.0 * mt * t * ctrl.x + t * t * b.x,
+                mt * mt * a.y + 2.0 * mt * t * ctrl.y + t * t * b.y,
+            ));
+        }
+        pts
+    } else if matches!(kind, 4 | 5) {
+        vec![a, Pos2::new(b.x, a.y), b]
+    } else {
+        vec![a, b]
+    };
+    (pts, double, true, open)
+}
+
+/// 计算箭头尖端的三角形/开放线段点（每端 3 点或 2 线段）。
+fn arrow_head_points(tip: Pos2, prev: Pos2, width: f32) -> (Pos2, Pos2, Pos2) {
+    let delta = tip - prev;
+    let len = delta.length().max(0.001);
+    let dir = delta / len;
+    let head = (width * 4.0).max(14.0).min(len.max(14.0));
+    let perp = egui::vec2(-dir.y, dir.x);
+    let base = tip - dir * head;
+    let left = base + perp * head * 0.5;
+    let right = base - perp * head * 0.5;
+    (base, left, right)
+}
+
+fn dash_params(width: f32, dash: u8) -> (f32, f32) {
+    match dash {
+        1 => (width.mul_add(2.2, 4.0).max(6.0), (width * 1.4).max(4.0)),
+        2 => ((width * 0.6).max(1.5), (width * 1.8).max(2.5)),
+        _ => (0.0, 0.0),
+    }
+}
+
+fn paint_path(painter: &egui::Painter, pts: &[Pos2], color: Color32, width: f32, dash: u8, closed: bool) {
+    if pts.len() < 2 {
+        return;
+    }
+    let stroke = Stroke::new(width.max(1.0), color);
+    let mut path: Vec<Pos2> = pts.to_vec();
+    if closed && path.first() != path.last() {
+        path.push(path[0]);
+    }
+    if dash == 0 {
+        painter.add(egui::Shape::line(path, stroke));
+    } else {
+        let (d, g) = dash_params(width, dash);
+        painter.extend(egui::Shape::dashed_line(&path, stroke, d, g));
+    }
 }
 
 impl Annotation {
@@ -107,10 +178,17 @@ impl Annotation {
         match &self.shape {
             Shape::Rect { a, b }
             | Shape::Ellipse { a, b }
-            | Shape::Arrow { a, b }
             | Shape::Line { a, b }
             | Shape::Highlight { a, b }
             | Shape::Mosaic { a, b } => Rect::from_two_pos(*a, *b).expand(pad),
+            Shape::Arrow { a, b } => {
+                let (pts, _, _, _) = arrow_geometry(self.arrow_kind, *a, *b);
+                let mut r = Rect::NOTHING;
+                for p in pts {
+                    r = r.union(Rect::from_pos(p));
+                }
+                r.expand(pad.max((self.width * 2.2).max(14.0)))
+            }
             Shape::Pen { points } => {
                 let mut min = Pos2::new(f32::INFINITY, f32::INFINITY);
                 let mut max = Pos2::new(f32::NEG_INFINITY, f32::NEG_INFINITY);
@@ -236,20 +314,31 @@ impl Annotation {
                 near_polyline(pos, &pts, tol)
             }
             Shape::Arrow { a, b } => {
-                let delta = *b - *a;
-                let len = delta.length();
-                if len < 1.0 {
-                    return (pos - *a).length() <= tol;
+                let (pts, double, _, _) = arrow_geometry(self.arrow_kind, *a, *b);
+                let tol_head = tol.max((self.width * 2.0).max(10.0));
+                if near_polyline(pos, &pts, tol) {
+                    return true;
                 }
-                let dir = delta / len;
-                let head = (self.width * 4.0).max(14.0).min(len);
-                let base = *b - dir * head;
-                let perp = egui::vec2(-dir.y, dir.x);
-                let left = base + perp * head * 0.5;
-                let right = base - perp * head * 0.5;
-                near_segment(pos, *a, base, tol)
-                    || near_segment(pos, *b, left, tol)
-                    || near_segment(pos, *b, right, tol)
+                let n = pts.len();
+                if n >= 2 {
+                    let (_, l, r) = arrow_head_points(pts[n - 1], pts[n - 2], self.width);
+                    if near_segment(pos, pts[n - 1], l, tol_head)
+                        || near_segment(pos, pts[n - 1], r, tol_head)
+                        || near_segment(pos, l, r, tol_head)
+                    {
+                        return true;
+                    }
+                    if double {
+                        let (_, l, r) = arrow_head_points(pts[0], pts[1], self.width);
+                        if near_segment(pos, pts[0], l, tol_head)
+                            || near_segment(pos, pts[0], r, tol_head)
+                            || near_segment(pos, l, r, tol_head)
+                        {
+                            return true;
+                        }
+                    }
+                }
+                false
             }
             Shape::Line { a, b } => near_segment(pos, *a, *b, tol),
             Shape::Pen { points } => {
@@ -276,50 +365,66 @@ impl Annotation {
         match &self.shape {
             Shape::Rect { a, b } => {
                 let rect = Rect::from_two_pos(*a, *b);
-                painter.rect_stroke(
-                    rect,
-                    egui::CornerRadius::ZERO,
-                    stroke,
-                    StrokeKind::Middle,
-                );
+                let pts = [
+                    rect.left_top(),
+                    rect.right_top(),
+                    rect.right_bottom(),
+                    rect.left_bottom(),
+                ];
+                if self.filled {
+                    let fill = Color32::from_rgba_unmultiplied(self.color.r(), self.color.g(), self.color.b(), 110);
+                    painter.rect_filled(rect, egui::CornerRadius::ZERO, fill);
+                }
+                paint_path(painter, &pts, self.color, self.width, self.dash, true);
             }
             Shape::Ellipse { a, b } => {
                 let rect = Rect::from_two_pos(*a, *b);
                 let center = rect.center();
                 let rx = (rect.width() * 0.5).max(0.5);
                 let ry = (rect.height() * 0.5).max(0.5);
-                let mut pts = Vec::with_capacity(65);
-                for i in 0..=64 {
+                let mut pts = Vec::with_capacity(64);
+                for i in 0..64 {
                     let t = i as f32 / 64.0 * std::f32::consts::TAU;
                     pts.push(Pos2::new(center.x + rx * t.cos(), center.y + ry * t.sin()));
                 }
-                painter.add(egui::Shape::line(pts, stroke));
+                if self.filled {
+                    let fill = Color32::from_rgba_unmultiplied(self.color.r(), self.color.g(), self.color.b(), 110);
+                    painter.add(egui::Shape::convex_polygon(pts.clone(), fill, Stroke::NONE));
+                }
+                paint_path(painter, &pts, self.color, self.width, self.dash, true);
             }
             Shape::Arrow { a, b } => {
-                let delta = *b - *a;
-                let len = delta.length();
-                if len < 1.0 {
+                let (pts, double, _, open) = arrow_geometry(self.arrow_kind, *a, *b);
+                if pts.len() < 2 {
                     return;
                 }
-                let dir = delta / len;
-                let head = (self.width * 4.0).max(14.0).min(len);
-                let base = *b - dir * head;
-                let perp = egui::vec2(-dir.y, dir.x);
-                let left = base + perp * head * 0.5;
-                let right = base - perp * head * 0.5;
-                painter.line_segment([*a, base], stroke);
-                painter.add(egui::Shape::convex_polygon(
-                    vec![*b, left, right],
-                    self.color,
-                    Stroke::NONE,
-                ));
+                paint_path(painter, &pts, self.color, self.width, self.dash, false);
+                let n = pts.len();
+                let draw_head = |tip: Pos2, prev: Pos2| {
+                    let (base, left, right) = arrow_head_points(tip, prev, self.width);
+                    if open {
+                        painter.line_segment([tip, left], stroke);
+                        painter.line_segment([tip, right], stroke);
+                    } else {
+                        painter.add(egui::Shape::convex_polygon(
+                            vec![tip, left, right],
+                            self.color,
+                            Stroke::NONE,
+                        ));
+                        let _ = base;
+                    }
+                };
+                draw_head(pts[n - 1], pts[n - 2]);
+                if double {
+                    draw_head(pts[0], pts[1]);
+                }
             }
             Shape::Line { a, b } => {
-                painter.line_segment([*a, *b], stroke);
+                paint_path(painter, &[*a, *b], self.color, self.width, self.dash, false);
             }
             Shape::Pen { points } => {
                 if points.len() >= 2 {
-                    painter.add(egui::Shape::line(points.clone(), stroke));
+                    paint_path(painter, points, self.color, self.width, self.dash, false);
                 } else if let Some(p) = points.first() {
                     painter.circle_filled(*p, self.width * 0.5, self.color);
                 }

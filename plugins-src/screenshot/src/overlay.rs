@@ -31,7 +31,7 @@ use crate::smart::SmartSelector;
 use crate::{ShotConfig, default_save_dir, expand_env};
 
 const TOOLBAR_W: f32 = 860.0;
-const TOOLBAR_H_EST: f32 = 108.0;
+const TOOLBAR_H_EST: f32 = 146.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OverlayMode {
@@ -385,6 +385,10 @@ struct ShotApp {
     color: Color32,
     width: f32,
     font_size: f32,
+    /// 后续绘制默认样式：线型 / 填充 / 箭头样式
+    dash_style: u8,
+    filled: bool,
+    arrow_kind: u8,
     annotations: Vec<Annotation>,
     /// 当前选中的标注元素（Move 工具点击元素线条/区域选中）
     selected_ann: Option<usize>,
@@ -473,6 +477,9 @@ impl ShotApp {
             color: Color32::from_rgb(245, 34, 45),
             width: 4.0,
             font_size: 22.0,
+            dash_style: 0,
+            filled: false,
+            arrow_kind: 0,
             annotations: Vec::new(),
             selected_ann: None,
             ann_drag: None,
@@ -667,6 +674,9 @@ impl ShotApp {
             color: self.color,
             width: self.width,
             font_size: self.font_size,
+            dash: self.dash_style,
+            filled: self.filled,
+            arrow_kind: self.arrow_kind,
         })
     }
 
@@ -711,6 +721,9 @@ impl ShotApp {
             color: edit.color,
             width: self.width,
             font_size: edit.font_size,
+            dash: 0,
+            filled: false,
+            arrow_kind: 0,
         });
     }
 
@@ -1741,6 +1754,9 @@ impl ShotApp {
                                     color: self.color,
                                     width: self.width,
                                     font_size: self.font_size,
+                                    dash: 0,
+                                    filled: false,
+                                    arrow_kind: 0,
                                 });
                             }
                             Tool::Eraser => {
@@ -2170,6 +2186,32 @@ impl ShotApp {
         let orig_font_size = font_size;
         let active_tool = self.tool;
         let show_font_slider = matches!(active_tool, Tool::Text | Tool::Number);
+        let sel_shape_is_stroke = matches!(
+            selected_ann.map(|a| &a.shape),
+            Some(Shape::Rect { .. } | Shape::Ellipse { .. } | Shape::Arrow { .. } | Shape::Line { .. } | Shape::Pen { .. })
+        );
+        let active_is_stroke = matches!(
+            active_tool,
+            Tool::Rect | Tool::Ellipse | Tool::Arrow | Tool::Line | Tool::Pen
+        );
+        let show_style_row = selected_ann.is_some() || active_is_stroke;
+        let show_fill = match selected_ann.map(|a| &a.shape) {
+            Some(Shape::Rect { .. } | Shape::Ellipse { .. }) => true,
+            Some(_) => false,
+            None => matches!(active_tool, Tool::Rect | Tool::Ellipse),
+        };
+        let show_arrow = match selected_ann.map(|a| &a.shape) {
+            Some(Shape::Arrow { .. }) => true,
+            Some(_) => false,
+            None => active_tool == Tool::Arrow,
+        };
+        let _ = sel_shape_is_stroke;
+        let mut dash_val = selected_ann.map(|a| a.dash).unwrap_or(self.dash_style);
+        let mut filled_val = selected_ann.map(|a| a.filled).unwrap_or(self.filled);
+        let mut arrow_val = selected_ann.map(|a| a.arrow_kind).unwrap_or(self.arrow_kind);
+        let orig_dash = dash_val;
+        let orig_filled = filled_val;
+        let orig_arrow = arrow_val;
         let active_color = selected_ann.map(|a| a.color).unwrap_or(self.color);
 
         let area = egui::Area::new(egui::Id::unique("zephin_shot_toolbar"))
@@ -2309,9 +2351,88 @@ impl ShotApp {
                                 }
                             });
                         });
+                        if show_style_row {
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                ui.label(egui::RichText::new("线型").small().color(pal.muted));
+                                for (label, val) in [("实线", 0u8), ("虚线", 1), ("点线", 2)] {
+                                    let btn = if dash_val == val {
+                                        SoftButton::primary(label)
+                                    } else {
+                                        SoftButton::new(label)
+                                    };
+                                    if ui.add(btn.small().min_size(egui::vec2(42.0, 24.0))).clicked() {
+                                        dash_val = val;
+                                    }
+                                }
+                                if show_fill {
+                                    let btn = if filled_val {
+                                        SoftButton::primary("填充")
+                                    } else {
+                                        SoftButton::new("填充")
+                                    };
+                                    if ui.add(btn.small().min_size(egui::vec2(42.0, 24.0))).clicked() {
+                                        filled_val = !filled_val;
+                                    }
+                                }
+                                if show_arrow {
+                                    ui.add_space(4.0);
+                                    ui.label(egui::RichText::new("箭头").small().color(pal.muted));
+                                    const ARROWS: &[(&str, u8)] = &[
+                                        ("常规", 0),
+                                        ("双向", 1),
+                                        ("曲线", 2),
+                                        ("曲线双向", 3),
+                                        ("折线", 4),
+                                        ("折线双向", 5),
+                                        ("开放", 6),
+                                        ("开放双向", 7),
+                                    ];
+                                    for (label, val) in ARROWS {
+                                        let btn = if arrow_val == *val {
+                                            SoftButton::primary(*label)
+                                        } else {
+                                            SoftButton::new(*label)
+                                        };
+                                        if ui
+                                            .add(btn.small().min_size(egui::vec2(42.0, 24.0)))
+                                            .clicked()
+                                        {
+                                            arrow_val = *val;
+                                        }
+                                    }
+                                }
+                            });
+                        }
                     });
             });
         self.toolbar_rect = area.response.rect;
+        let style_changed = dash_val != orig_dash || filled_val != orig_filled || arrow_val != orig_arrow;
+        if style_changed {
+            if let Some(idx) = self.selected_ann {
+                if self.annotations.get(idx).is_some() {
+                    self.push_undo();
+                    if let Some(ann) = self.annotations.get_mut(idx) {
+                        if show_style_row {
+                            if sel_shape_is_stroke {
+                                ann.dash = dash_val;
+                            }
+                            if show_fill {
+                                ann.filled = filled_val;
+                            }
+                            if show_arrow {
+                                ann.arrow_kind = arrow_val;
+                            }
+                        }
+                    }
+                }
+            } else {
+                self.dash_style = dash_val;
+                self.filled = filled_val;
+                self.arrow_kind = arrow_val;
+            }
+        }
         if show_font_slider && (font_size - orig_font_size).abs() > 0.01 {
             font_size = font_size.clamp(12.0, 72.0);
             if let Some(idx) = self.selected_ann {
