@@ -611,6 +611,8 @@ struct ShotApp {
     font_mono: bool,
     /// 每个工具上次使用的默认样式
     tool_styles: Vec<(Tool, StyleSnapshot)>,
+    /// 上次写入磁盘的工具栏偏好 JSON（用于变更检测，避免每帧重复写文件）
+    prefs_saved: Option<String>,
     /// 文字样式默认值
     font_bold: bool,
     font_italic: bool,
@@ -760,6 +762,7 @@ impl ShotApp {
             symbol_kind: 0,
             font_mono: false,
             tool_styles: Vec::new(),
+            prefs_saved: None,
             font_bold: false,
             font_italic: false,
             font_underline: false,
@@ -813,6 +816,8 @@ impl ShotApp {
             focus_until: None,
             measure_ctx: None,
         };
+        let mut app = app;
+        app.load_toolbar_prefs();
         app
     }
 
@@ -856,6 +861,89 @@ impl ShotApp {
         self.text_bg = s.text_bg;
         self.text_stroke = s.text_stroke;
         self.opacity = s.opacity;
+    }
+
+    /// 工具栏样式记忆文件（跨多次截图保留上次使用的颜色/线宽/文字样式等）。
+    fn toolbar_prefs_path(&self) -> Option<std::path::PathBuf> {
+        let dir = self.cfg.data_dir.trim();
+        if dir.is_empty() {
+            return None;
+        }
+        Some(std::path::PathBuf::from(dir).join("toolbar_prefs.json"))
+    }
+
+    fn toolbar_prefs_json(&self) -> serde_json::Value {
+        let recent: Vec<serde_json::Value> = self
+            .recent_colors
+            .iter()
+            .map(|c| serde_json::json!([c.r(), c.g(), c.b(), c.a()]))
+            .collect();
+        let styles: Vec<serde_json::Value> = self
+            .tool_styles
+            .iter()
+            .map(|(t, s)| serde_json::json!({ "tool": t.label(), "style": s.to_json() }))
+            .collect();
+        serde_json::json!({
+            "style": self.snapshot_style().to_json(),
+            "symbol_kind": self.symbol_kind,
+            "spotlight_kind": self.spotlight_kind,
+            "recent_colors": recent,
+            "tool_styles": styles,
+        })
+    }
+
+    fn load_toolbar_prefs(&mut self) {
+        let Some(path) = self.toolbar_prefs_path() else { return; };
+        let Ok(text) = std::fs::read_to_string(path) else { return; };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return; };
+        if let Some(style) = v.get("style") {
+            let snap = StyleSnapshot::from_json(style);
+            self.apply_style_snapshot(&snap);
+        }
+        if let Some(k) = v.get("symbol_kind").and_then(|x| x.as_u64()) {
+            self.symbol_kind = (k as u8).min(5);
+        }
+        if let Some(k) = v.get("spotlight_kind").and_then(|x| x.as_u64()) {
+            self.spotlight_kind = (k as u8).min(3);
+        }
+        if let Some(arr) = v.get("recent_colors").and_then(|x| x.as_array()) {
+            self.recent_colors = arr
+                .iter()
+                .filter_map(|c| {
+                    let a = c.as_array()?;
+                    let g = |i: usize, d: u8| {
+                        a.get(i).and_then(|x| x.as_u64()).map(|x| x as u8).unwrap_or(d)
+                    };
+                    Some(Color32::from_rgba_unmultiplied(g(0, 245), g(1, 34), g(2, 45), g(3, 255)))
+                })
+                .take(8)
+                .collect();
+        }
+        if let Some(arr) = v.get("tool_styles").and_then(|x| x.as_array()) {
+            self.tool_styles = arr
+                .iter()
+                .filter_map(|item| {
+                    let name = item.get("tool").and_then(|x| x.as_str())?;
+                    let tool = Tool::ALL.iter().copied().find(|t| t.label() == name)?;
+                    let style = item.get("style")?;
+                    Some((tool, StyleSnapshot::from_json(style)))
+                })
+                .collect();
+        }
+    }
+
+    /// 每帧检查工具栏偏好是否变化；有变化才写盘，实现跨截图会话的样式记忆。
+    fn save_toolbar_prefs_if_changed(&mut self) {
+        let text = self.toolbar_prefs_json().to_string();
+        if self.prefs_saved.as_deref() == Some(text.as_str()) {
+            return;
+        }
+        self.prefs_saved = Some(text.clone());
+        let Some(path) = self.toolbar_prefs_path() else { return; };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, text);
     }
 
     fn push_undo(&mut self) {
@@ -5203,6 +5291,7 @@ impl eframe::App for ShotApp {
                 self.focus_until = None;
             }
         }
+        self.save_toolbar_prefs_if_changed();
     }
 }
 
