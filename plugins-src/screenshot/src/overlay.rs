@@ -1534,7 +1534,48 @@ impl ShotApp {
                     self.cycle_candidate(screen, steps);
                 }
             } else if let Some(sel) = self.selection {
-                if self.tool == Tool::Move {
+                // 选中了标注元素时，滚轮调整该元素大小（以元素中心为锚点缩放，每格约 6%）
+                if let Some(idx) = self.selected_ann {
+                    if idx < self.annotations.len() {
+                        let painter = ui.painter().clone();
+                        let old = self.annotations[idx].bounds(&painter);
+                        let factor = if steps > 0 {
+                            1.06_f32.powi(steps)
+                        } else {
+                            0.94_f32.powi(-steps)
+                        };
+                        let nw = (old.width() * factor)
+                            .clamp(12.0, sel.width().max(12.0));
+                        let nh = (old.height() * factor)
+                            .clamp(12.0, sel.height().max(12.0));
+                        let center = old.center();
+                        let mut new_rect = Rect::from_center_size(center, egui::vec2(nw, nh));
+                        let dx = if new_rect.left() < sel.left() {
+                            sel.left() - new_rect.left()
+                        } else if new_rect.right() > sel.right() {
+                            sel.right() - new_rect.right()
+                        } else {
+                            0.0
+                        };
+                        let dy = if new_rect.top() < sel.top() {
+                            sel.top() - new_rect.top()
+                        } else if new_rect.bottom() > sel.bottom() {
+                            sel.bottom() - new_rect.bottom()
+                        } else {
+                            0.0
+                        };
+                        new_rect = new_rect.translate(egui::vec2(dx, dy));
+                        let mut updated = self.annotations[idx].clone();
+                        updated.resize_to_bounds(old, new_rect);
+                        self.push_undo();
+                        self.annotations[idx] = updated;
+                        ui.ctx().request_repaint();
+                        if over_toolbar {
+                            return;
+                        }
+                    }
+                    ui.ctx().request_repaint();
+                } else if self.tool == Tool::Move {
                     let min_size = 24.0_f32;
                     let max_inset = ((sel.width().min(sel.height()) - min_size) / 2.0)
                         .floor()
