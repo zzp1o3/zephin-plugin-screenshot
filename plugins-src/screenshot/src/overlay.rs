@@ -19,8 +19,9 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, SetForegroundWindow, SetWindowPos,
-    ShowWindow, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
+    GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
+    LWA_ALPHA, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WS_EX_LAYERED,
 };
 use zephin_ui::theme::{palette, shadow_card};
 use zephin_ui::widgets::{SoftButton, tilt_slider};
@@ -707,21 +708,19 @@ struct ShotApp {
     focus_until: Option<Instant>,
     /// 非绘制的测量用 egui Context（对齐/粘贴/碰撞测量）
     measure_ctx: Option<egui::Context>,
+    /// 分层窗口透明化已完成、等待下一帧把不透明度拉回 255
+    alpha_pending: bool,
 }
 
 impl ShotApp {
-    /// 结束覆盖层：先用 Win32 同步隐藏窗口（DWM 立即移除图层，不产生关闭过渡/残帧），
-    /// 再请求关闭进程。
+    /// 结束覆盖层：请求关闭视口；另起兜底线程，若 800ms 内进程仍未退出则强制结束，
+    /// 避免残留进程让宿主误判「截图窗口仍打开」从而拒绝后续触发。
     fn close_shot(&mut self, ctx: &egui::Context) {
-        if self.hwnd_cache != 0 {
-            unsafe {
-                let _ = ShowWindow(
-                    HWND(self.hwnd_cache as *mut core::ffi::c_void),
-                    SW_HIDE,
-                );
-            }
-        }
-        self.close_shot(&ctx);
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(800));
+            std::process::exit(0);
+        });
+        ctx.send_viewport_cmd(ViewportCommand::Close);
     }
 }
 
@@ -850,6 +849,7 @@ impl ShotApp {
             hwnd_cache: 0,
             focus_until: None,
             measure_ctx: None,
+            alpha_pending: false,
         };
         let mut app = app;
         app.load_toolbar_prefs();
@@ -5304,9 +5304,39 @@ impl eframe::App for ShotApp {
             ctx.request_repaint();
         }
 
+        // 分层窗口 alpha 两阶段显形：
+        // ① 显示前把窗口设为 WS_EX_LAYERED + alpha=0（可见但完全透明）；
+        // ② 下一帧（首帧已渲染并完成 swap）再把 alpha 拉回 255。
+        // egui 的可见性命令在帧渲染+swap 之后才应用，但 DWM 首次合成新窗口时仍可能
+        // 先拿不到新表面（露出黑色），alpha=0 让这段过渡彻底不可见。
+        if self.alpha_pending && hwnd != 0 {
+            self.alpha_pending = false;
+            unsafe {
+                let _ = SetLayeredWindowAttributes(
+                    HWND(hwnd as *mut core::ffi::c_void),
+                    windows::Win32::Foundation::COLORREF(0),
+                    255,
+                    LWA_ALPHA,
+                );
+            }
+        }
         if !self.shown {
             // 窗口先隐藏渲染出第一帧（冻结截图已上传纹理），再显示，避免白/黑闪屏
             self.shown = true;
+            if hwnd != 0 {
+                unsafe {
+                    let h = HWND(hwnd as *mut core::ffi::c_void);
+                    let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+                    SetWindowLongPtrW(h, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
+                    let _ = SetLayeredWindowAttributes(
+                        h,
+                        windows::Win32::Foundation::COLORREF(0),
+                        0,
+                        LWA_ALPHA,
+                    );
+                }
+                self.alpha_pending = true;
+            }
             ctx.send_viewport_cmd(ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(ViewportCommand::Focus);
             self.focus_until = Some(Instant::now() + Duration::from_millis(900));

@@ -20,6 +20,28 @@ const BORDER_COLOR: (u8, u8, u8) = (105, 177, 255);
 /// 贴图外围蓝色边框宽度（2 物理像素，绘制在图片外侧）。
 const BORDER_WIDTH_PX: f32 = 2.0;
 
+/// 分层窗口显形：设置 WS_EX_LAYERED 并把不透明度设为 `alpha`（0=完全不可见，255=正常）。
+fn set_window_alpha(hwnd: isize, alpha: u8) {
+    if hwnd == 0 {
+        return;
+    }
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetWindowLongPtrW, LWA_ALPHA, SetLayeredWindowAttributes, SetWindowLongPtrW,
+        WS_EX_LAYERED,
+    };
+    unsafe {
+        let h = windows::Win32::Foundation::HWND(hwnd as *mut core::ffi::c_void);
+        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        SetWindowLongPtrW(h, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
+        let _ = SetLayeredWindowAttributes(
+            h,
+            windows::Win32::Foundation::COLORREF(0),
+            alpha,
+            LWA_ALPHA,
+        );
+    }
+}
+
 /// 关闭窗口的 DWM 过渡动画（淡入淡出/缩放），避免贴图出现/关闭时闪一下。
 fn disable_dwm_transitions(hwnd: isize) {
     if hwnd == 0 {
@@ -63,6 +85,8 @@ struct PinApp {
     /// 首帧绘制完成后才显示窗口（避免空窗/白帧闪现）
     shown: bool,
     hwnd: isize,
+    /// 已以 alpha=0 显形，等下一帧把不透明度拉回 255
+    alpha_pending: bool,
 }
 
 impl PinApp {
@@ -101,6 +125,7 @@ impl PinApp {
             ocr_rx: None,
             shown: false,
             hwnd: 0,
+            alpha_pending: false,
         }
     }
 
@@ -532,9 +557,19 @@ impl eframe::App for PinApp {
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
 
+        // 两阶段显形：先以 alpha=0 分层窗口显形（窗口存在但看不见），
+        // 下一帧首帧已渲染/swap 后再拉回 255，避免显示瞬间露出未就绪表面（黑闪）。
+        if self.alpha_pending && self.hwnd != 0 {
+            self.alpha_pending = false;
+            set_window_alpha(self.hwnd, 255);
+        }
         // 首帧内容已绘制（贴图纹理已上传）后再显示窗口，避免先出现空窗再出图的一闪
         if !self.shown {
             self.shown = true;
+            if self.hwnd != 0 {
+                set_window_alpha(self.hwnd, 0);
+                self.alpha_pending = true;
+            }
             ctx.send_viewport_cmd(ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(ViewportCommand::Focus);
             ctx.request_repaint();
