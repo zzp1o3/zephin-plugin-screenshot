@@ -450,7 +450,9 @@ pub fn run_overlay(mode: &str) -> i32 {
     let iw = image.width() as f32;
     let ih = image.height() as f32;
     let pos = egui::pos2(origin.0 as f32 / scale, origin.1 as f32 / scale);
-    let size = egui::vec2(iw / scale, ih / scale);
+    // 比整块显示器小 2 像素：避免命中 Windows 的「全屏优化」（铺满显示器的无边框窗口
+    // 会让 DWM 切 direct-flip，切换瞬间整屏黑一下）。
+    let size = egui::vec2((iw - 2.0).max(1.0) / scale, (ih - 2.0).max(1.0) / scale);
     let overlay_mode = match mode {
         "fullscreen" => OverlayMode::Fullscreen,
         "record" => OverlayMode::Record,
@@ -5083,8 +5085,8 @@ impl eframe::App for ShotApp {
                         None,
                         self.origin.0,
                         self.origin.1,
-                        iw as i32,
-                        ih as i32,
+                        (iw as i32 - 2).max(1),
+                        (ih as i32 - 2).max(1),
                         SWP_NOZORDER | SWP_NOACTIVATE,
                     );
                 }
