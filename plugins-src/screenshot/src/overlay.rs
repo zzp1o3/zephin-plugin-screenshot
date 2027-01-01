@@ -376,6 +376,15 @@ pub fn run_overlay(mode: &str) -> i32 {
     if cfg.delay_secs > 0.0 {
         std::thread::sleep(Duration::from_secs_f64(cfg.delay_secs.clamp(0.0, 30.0)));
     }
+    // 诊断：从捕获一开始就高频采样屏幕中心像素，覆盖整个显示流程
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+        unsafe {
+            let cx = GetSystemMetrics(SM_CXSCREEN) / 2;
+            let cy = GetSystemMetrics(SM_CYSCREEN) / 2;
+            start_screen_sampler(&cfg, cx, cy);
+        }
+    }
     let focus_target = if mode == "focused" {
         foreground_focus_target()
     } else {
@@ -5537,12 +5546,6 @@ impl eframe::App for ShotApp {
                     &format!("f{} CLOAK ok={ok} -> {}", self.diag_frame, cloak_state(hwnd)),
                 );
                 self.reveal_frames = 0;
-                let (iw, ih) = self.img.dimensions();
-                start_screen_sampler(
-                    &self.cfg,
-                    self.origin.0 + (iw / 2) as i32,
-                    self.origin.1 + (ih / 2) as i32,
-                );
             }
             ctx.send_viewport_cmd(ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(ViewportCommand::Focus);
