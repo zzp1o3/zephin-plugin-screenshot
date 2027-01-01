@@ -49,39 +49,50 @@ fn diag_log(cfg: &ShotConfig, msg: &str) {
 
 /// DWM cloak：让窗口对 DWM 完全不可见（不合成），但窗口仍是「可见」状态，
 /// 可正常被 winit 管理、正常接收输入。用于在首帧内容就绪前把窗口藏起来。
-fn set_cloak(hwnd: isize, cloak: bool) {
+fn set_cloak(hwnd: isize, cloak: bool) -> bool {
     if hwnd == 0 {
-        return;
+        return false;
     }
     use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK};
     unsafe {
         let v: i32 = if cloak { 1 } else { 0 };
-        let _ = DwmSetWindowAttribute(
+        DwmSetWindowAttribute(
             HWND(hwnd as *mut core::ffi::c_void),
             DWMWA_CLOAK,
             &v as *const i32 as *const core::ffi::c_void,
             std::mem::size_of::<i32>() as u32,
-        );
+        )
+        .is_ok()
     }
 }
 
-/// 读取窗口当前 cloak / visible 状态（诊断日志）。
+/// 读取屏幕某物理像素的颜色（诊断用：判断覆盖层此刻是否真的显示在屏幕上）。
+fn screen_pixel_at(x: i32, y: i32) -> String {
+    use windows::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
+    unsafe {
+        let hdc = GetDC(None);
+        if hdc.0.is_null() {
+            return "no-hdc".into();
+        }
+        let c = GetPixel(hdc, x, y).0;
+        ReleaseDC(None, hdc);
+        if c == u32::MAX {
+            "invalid".into()
+        } else {
+            format!("({},{},{})", c & 0xFF, (c >> 8) & 0xFF, (c >> 16) & 0xFF)
+        }
+    }
+}
+
+/// 读取窗口可见状态（诊断日志；DWMWA_CLOAK 不支持 DwmGetWindowAttribute 读取）。
 fn cloak_state(hwnd: isize) -> String {
-    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAK};
     if hwnd == 0 {
         return "no-hwnd".into();
     }
     unsafe {
         let h = HWND(hwnd as *mut core::ffi::c_void);
-        let mut v: i32 = -1;
-        let r = DwmGetWindowAttribute(
-            h,
-            DWMWA_CLOAK,
-            &mut v as *mut i32 as *mut core::ffi::c_void,
-            std::mem::size_of::<i32>() as u32,
-        );
         let vis = windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(h).as_bool();
-        format!("cloak={v} get={} visible={vis}", r.is_ok())
+        format!("visible={vis}")
     }
 }
 
@@ -339,6 +350,23 @@ pub fn run_overlay(mode: &str) -> i32 {
             scale
         ),
     );
+    // 诊断开关：data_dir/diag_mode.txt 内容为 noshow 时，抓屏后直接退出、不建窗口。
+    // 用于判断「触发瞬间的闪」是否与覆盖层窗口无关（例如来自抓屏阶段）。
+    let diag_mode = {
+        let dir = cfg.data_dir.trim();
+        if dir.is_empty() {
+            String::new()
+        } else {
+            std::fs::read_to_string(std::path::PathBuf::from(dir).join("diag_mode.txt"))
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        }
+    };
+    if diag_mode == "noshow" {
+        diag_log(&cfg, "diag_mode=noshow -> exit without window");
+        return 0;
+    }
     let iw = image.width() as f32;
     let ih = image.height() as f32;
     let pos = egui::pos2(origin.0 as f32 / scale, origin.1 as f32 / scale);
@@ -5388,15 +5416,43 @@ impl eframe::App for ShotApp {
         if self.shown && self.reveal_frames < 2 && hwnd != 0 {
             self.reveal_frames = self.reveal_frames.saturating_add(1);
             if self.reveal_frames == 2 {
-                set_cloak(hwnd, false);
+                let ok = set_cloak(hwnd, false);
+                let (iw, ih) = self.img.dimensions();
+                let (cx, cy) = (iw / 2, ih / 2);
+                let orig = self
+                    .img
+                    .get_pixel_checked(cx, cy)
+                    .map(|p| format!("({},{},{})", p[0], p[1], p[2]))
+                    .unwrap_or_else(|| "none".into());
+                let sx = self.origin.0 + cx as i32;
+                let sy = self.origin.1 + cy as i32;
                 diag_log(
                     &self.cfg,
-                    &format!("f{} UNCLOAK -> {}", self.diag_frame, cloak_state(hwnd)),
+                    &format!(
+                        "f{} UNCLOAK ok={ok} -> {} screen_px_before={} frozen_px={orig}",
+                        self.diag_frame,
+                        cloak_state(hwnd),
+                        screen_pixel_at(sx, sy)
+                    ),
                 );
             } else {
+                let (iw, ih) = self.img.dimensions();
+                let (cx, cy) = (iw / 2, ih / 2);
+                let orig = self
+                    .img
+                    .get_pixel_checked(cx, cy)
+                    .map(|p| format!("({},{},{})", p[0], p[1], p[2]))
+                    .unwrap_or_else(|| "none".into());
+                let sx = self.origin.0 + cx as i32;
+                let sy = self.origin.1 + cy as i32;
                 diag_log(
                     &self.cfg,
-                    &format!("f{} wait-swap -> {}", self.diag_frame, cloak_state(hwnd)),
+                    &format!(
+                        "f{} wait-swap -> {} screen_px={} frozen_px={orig}",
+                        self.diag_frame,
+                        cloak_state(hwnd),
+                        screen_pixel_at(sx, sy)
+                    ),
                 );
                 ctx.request_repaint();
             }
@@ -5405,10 +5461,10 @@ impl eframe::App for ShotApp {
             // 窗口先隐藏渲染出第一帧（冻结截图已上传纹理），再显示，避免白/黑闪屏
             self.shown = true;
             if hwnd != 0 {
-                set_cloak(hwnd, true);
+                let ok = set_cloak(hwnd, true);
                 diag_log(
                     &self.cfg,
-                    &format!("f{} CLOAK -> {}", self.diag_frame, cloak_state(hwnd)),
+                    &format!("f{} CLOAK ok={ok} -> {}", self.diag_frame, cloak_state(hwnd)),
                 );
                 self.reveal_frames = 0;
             }
