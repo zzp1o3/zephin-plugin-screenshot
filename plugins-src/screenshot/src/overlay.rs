@@ -31,6 +31,47 @@ use crate::scroll::ScrollAxis;
 use crate::smart::SmartSelector;
 use crate::{ShotConfig, default_save_dir, expand_env};
 
+/// 覆盖层呈现时序诊断日志（data_dir/logs/shot-diag.log）。
+fn diag_log(cfg: &ShotConfig, msg: &str) {
+    let dir = cfg.data_dir.trim();
+    if dir.is_empty() {
+        return;
+    }
+    let path = std::path::PathBuf::from(dir).join("logs").join("shot-diag.log");
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let ts = chrono::Local::now().format("%H:%M:%S%.3f");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        use std::io::Write as _;
+        let _ = writeln!(f, "[{ts}] {msg}");
+    }
+}
+
+/// 读取窗口当前的分层/透明度/可见状态，用于诊断日志。
+fn alpha_state(hwnd: isize) -> String {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetLayeredWindowAttributes, IsWindowVisible, LAYERED_WINDOW_ATTRIBUTES_FLAGS,
+    };
+    if hwnd == 0 {
+        return "no-hwnd".into();
+    }
+    unsafe {
+        let h = HWND(hwnd as *mut core::ffi::c_void);
+        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        let layered = (ex & WS_EX_LAYERED.0 as isize) != 0;
+        let mut alpha: u8 = 0;
+        let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+        let got = GetLayeredWindowAttributes(h, None, Some(&mut alpha), Some(&mut flags));
+        let visible = IsWindowVisible(h).as_bool();
+        format!(
+            "layered={layered} alpha={alpha} flags={} get={} visible={visible}",
+            flags.0,
+            got.is_ok()
+        )
+    }
+}
+
 /// 关闭指定窗口的 DWM 过渡动画（淡入淡出/缩放变换），避免覆盖层与贴图显形、消失时
 /// 被系统动画拉出一闪。Windows 下 DWMWA_TRANSITIONS_FORCEDISABLED 对每个窗口生效。
 fn disable_dwm_transitions(hwnd: isize) {
@@ -275,6 +316,16 @@ pub fn run_overlay(mode: &str) -> i32 {
             return 2;
         }
     };
+    diag_log(
+        &cfg,
+        &format!(
+            "run_overlay captured {}x{} origin={:?} scale={} mode={mode}",
+            image.width(),
+            image.height(),
+            origin,
+            scale
+        ),
+    );
     let iw = image.width() as f32;
     let ih = image.height() as f32;
     let pos = egui::pos2(origin.0 as f32 / scale, origin.1 as f32 / scale);
@@ -709,12 +760,15 @@ struct ShotApp {
     measure_ctx: Option<egui::Context>,
     /// 显示后的帧计数：等到第 2 次 ui 调用（显示后首帧 swap 完成）再拉回不透明度 255
     alpha_frames: u8,
+    /// 诊断：ui 调用序号
+    diag_frame: u32,
 }
 
 impl ShotApp {
     /// 结束覆盖层：请求关闭视口；另起兜底线程，若 800ms 内进程仍未退出则强制结束，
     /// 避免残留进程让宿主误判「截图窗口仍打开」从而拒绝后续触发。
     fn close_shot(&mut self, ctx: &egui::Context) {
+        diag_log(&self.cfg, &format!("f{} close_shot ({})", self.diag_frame, alpha_state(self.hwnd_cache)));
         std::thread::spawn(|| {
             std::thread::sleep(Duration::from_millis(800));
             std::process::exit(0);
@@ -849,6 +903,7 @@ impl ShotApp {
             focus_until: None,
             measure_ctx: None,
             alpha_frames: 0,
+            diag_frame: 0,
         };
         let mut app = app;
         app.load_toolbar_prefs();
@@ -4877,12 +4932,17 @@ impl ShotApp {
 impl eframe::App for ShotApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.diag_frame = self.diag_frame.wrapping_add(1);
         if self.measure_ctx.is_none() {
             self.measure_ctx = Some(ctx.clone());
         }
         let hwnd = self.hwnd_cache_or_frame(frame);
         if hwnd != 0 && self.hwnd_cache == 0 {
             disable_dwm_transitions(hwnd);
+            diag_log(
+                &self.cfg,
+                &format!("f{} hwnd={} first-frame {}", self.diag_frame, hwnd, alpha_state(hwnd)),
+            );
         }
         self.hwnd_cache = hwnd;
         let screen = ui.max_rect().intersect(Rect::from_min_size(Pos2::ZERO, ui.max_rect().size()));
@@ -5307,14 +5367,24 @@ impl eframe::App for ShotApp {
             self.alpha_frames = self.alpha_frames.saturating_add(1);
             if self.alpha_frames == 2 {
                 unsafe {
-                    let _ = SetLayeredWindowAttributes(
+                    let r = SetLayeredWindowAttributes(
                         HWND(hwnd as *mut core::ffi::c_void),
                         windows::Win32::Foundation::COLORREF(0),
                         255,
                         LWA_ALPHA,
                     );
+                    diag_log(
+                        &self.cfg,
+                        &format!(
+                            "f{} SET alpha255 ok={} -> {}",
+                            self.diag_frame,
+                            r.is_ok(),
+                            alpha_state(hwnd)
+                        ),
+                    );
                 }
             } else {
+                diag_log(&self.cfg, &format!("f{} wait-swap -> {}", self.diag_frame, alpha_state(hwnd)));
                 ctx.request_repaint();
             }
         }
@@ -5326,11 +5396,20 @@ impl eframe::App for ShotApp {
                     let h = HWND(hwnd as *mut core::ffi::c_void);
                     let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
                     SetWindowLongPtrW(h, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
-                    let _ = SetLayeredWindowAttributes(
+                    let r = SetLayeredWindowAttributes(
                         h,
                         windows::Win32::Foundation::COLORREF(0),
                         0,
                         LWA_ALPHA,
+                    );
+                    diag_log(
+                        &self.cfg,
+                        &format!(
+                            "f{} ARM alpha0 ok={} -> {}",
+                            self.diag_frame,
+                            r.is_ok(),
+                            alpha_state(hwnd)
+                        ),
                     );
                 }
                 self.alpha_frames = 0;
