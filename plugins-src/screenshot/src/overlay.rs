@@ -4968,9 +4968,11 @@ impl eframe::App for ShotApp {
                     );
                 }
                 self.placed_window = true;
-                // 等 winit 应用新尺寸后再渲染/显示，避免首帧尺寸不匹配
-                ctx.request_repaint();
-                return;
+                // 不能在这里 return：
+                // eframe 在「第一次渲染帧」的结尾（EpiIntegration::post_rendering）会自动
+                // window.set_visible(true)。如果那一帧因为提前 return 只画了空内容，
+                // 显示出来就是清屏色（深色主题=黑）→ 触发瞬间黑闪。
+                // 所以第一帧必须直接画完整内容（定位与绘制同帧完成）。
             }
         }
         if !self.laser.is_empty() {
