@@ -66,22 +66,88 @@ fn set_cloak(hwnd: isize, cloak: bool) -> bool {
     }
 }
 
-/// 读取屏幕某物理像素的颜色（诊断用：判断覆盖层此刻是否真的显示在屏幕上）。
-fn screen_pixel_at(x: i32, y: i32) -> String {
-    use windows::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
+/// 采样屏幕某物理像素（BitBlt 1×1：比 GetPixel 对 DWM 合成内容更可靠）。
+fn screen_pixel_rgb(x: i32, y: i32) -> Option<(u8, u8, u8)> {
+    use windows::Win32::Graphics::Gdi::{
+        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
+        GetPixel, ReleaseDC, SelectObject, SRCCOPY,
+    };
     unsafe {
-        let hdc = GetDC(None);
-        if hdc.0.is_null() {
-            return "no-hdc".into();
+        let hdc_screen = GetDC(None);
+        if hdc_screen.0.is_null() {
+            return None;
         }
-        let c = GetPixel(hdc, x, y).0;
-        ReleaseDC(None, hdc);
+        let hdc_mem = CreateCompatibleDC(Some(hdc_screen));
+        let bmp = CreateCompatibleBitmap(hdc_screen, 1, 1);
+        let old = SelectObject(hdc_mem, bmp.into());
+        let _ = BitBlt(hdc_mem, 0, 0, 1, 1, Some(hdc_screen), x, y, SRCCOPY);
+        let c = GetPixel(hdc_mem, 0, 0).0;
+        SelectObject(hdc_mem, old);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(hdc_mem);
+        ReleaseDC(None, hdc_screen);
         if c == u32::MAX {
-            "invalid".into()
+            None
         } else {
-            format!("({},{},{})", c & 0xFF, (c >> 8) & 0xFF, (c >> 16) & 0xFF)
+            Some(((c & 0xFF) as u8, ((c >> 8) & 0xFF) as u8, ((c >> 16) & 0xFF) as u8))
         }
     }
+}
+
+fn screen_pixel_at(x: i32, y: i32) -> String {
+    match screen_pixel_rgb(x, y) {
+        Some((r, g, b)) => format!("({r},{g},{b})"),
+        None => "err".into(),
+    }
+}
+
+/// 高频采样线程：在窗口出现前后每 1ms 读一次屏幕中心像素，颜色变化就写入
+/// data_dir/logs/shot-sample.log（判断「闪黑」的确切时刻与内容）。
+fn start_screen_sampler(cfg: &ShotConfig, x: i32, y: i32) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    if RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let dir = cfg.data_dir.trim().to_string();
+    if dir.is_empty() {
+        RUNNING.store(false, Ordering::SeqCst);
+        return;
+    }
+    let path = std::path::PathBuf::from(&dir).join("logs").join("shot-sample.log");
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::thread::spawn(move || {
+        use std::io::Write as _;
+        let t0 = Instant::now();
+        let mut last: Option<(u8, u8, u8)> = None;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .ok();
+        loop {
+            let cur = screen_pixel_rgb(x, y);
+            if cur != last {
+                last = cur;
+                if let Some(f) = file.as_mut() {
+                    let ts = chrono::Local::now().format("%H:%M:%S%.3f");
+                    let val = match cur {
+                        Some((r, g, b)) => format!("({r},{g},{b})"),
+                        None => "err".into(),
+                    };
+                    let _ = writeln!(f, "[{ts}] +{:4}ms px={val}", t0.elapsed().as_millis());
+                    let _ = f.flush();
+                }
+            }
+            if t0.elapsed() > Duration::from_secs(5) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        RUNNING.store(false, Ordering::SeqCst);
+    });
 }
 
 /// 读取窗口可见状态（诊断日志；DWMWA_CLOAK 不支持 DwmGetWindowAttribute 读取）。
@@ -5416,6 +5482,10 @@ impl eframe::App for ShotApp {
         if self.shown && self.reveal_frames < 2 && hwnd != 0 {
             self.reveal_frames = self.reveal_frames.saturating_add(1);
             if self.reveal_frames == 2 {
+                // 先等 DWM 把当前已 swap 的帧合成完，再取消 cloak
+                unsafe {
+                    let _ = windows::Win32::Graphics::Dwm::DwmFlush();
+                }
                 let ok = set_cloak(hwnd, false);
                 let (iw, ih) = self.img.dimensions();
                 let (cx, cy) = (iw / 2, ih / 2);
@@ -5467,6 +5537,12 @@ impl eframe::App for ShotApp {
                     &format!("f{} CLOAK ok={ok} -> {}", self.diag_frame, cloak_state(hwnd)),
                 );
                 self.reveal_frames = 0;
+                let (iw, ih) = self.img.dimensions();
+                start_screen_sampler(
+                    &self.cfg,
+                    self.origin.0 + (iw / 2) as i32,
+                    self.origin.1 + (ih / 2) as i32,
+                );
             }
             ctx.send_viewport_cmd(ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(ViewportCommand::Focus);
