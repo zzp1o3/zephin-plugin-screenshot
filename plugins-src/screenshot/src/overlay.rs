@@ -284,6 +284,7 @@ pub fn run_overlay(mode: &str, warm: bool) -> i32 {
             .with_always_on_top()
             .with_resizable(false)
             .with_taskbar(false)
+            .with_transparent(true)
             .with_position(pos)
             .with_inner_size(size)
             .with_visible(false),
@@ -1391,9 +1392,9 @@ impl ShotApp {
         self.placed_window = false;
         self.first_frame = true;
         self.idle = true;
-        // 与上游一致：先把窗口立即藏掉（Win32 SW_HIDE 同步生效，DWM 直接移除该窗口图层，
-        // 后续任何复位帧都不会再上屏），再复位内容，避免复位后的全屏遮罩短暂上屏造成黑蒙版。
-        self.hide_window_now();
+        // 隐藏窗口走 egui/winit 命令（保持 winit 内部状态一致，光标/事件才能正常）；
+        // 空帧已通过 clear_color 全透明兜底，即使时序差一帧也不会出现黑蒙版。
+        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         self.warm_busy.store(false, Ordering::SeqCst);
         println!("idle");
         let _ = std::io::stdout().flush();
@@ -5187,6 +5188,12 @@ impl ShotApp {
 }
 
 impl eframe::App for ShotApp {
+    // 覆盖层内容全部是主动绘制的遮罩/截图画面；空帧（预热待命等）必须全透明，
+    // 否则 eframe 默认的不透明深灰清屏帧会在窗口显形瞬间上屏，形成全屏黑蒙版闪现。
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 0.0]
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if self.warm && self.idle {
@@ -5627,19 +5634,10 @@ impl eframe::App for ShotApp {
         if !self.shown {
             // 窗口先隐藏渲染出第一帧（冻结截图已上传纹理），再显示，避免白/黑闪屏
             self.shown = true;
-            if self.warm {
-                // 预热模式待命时用 Win32 SW_HIDE 隐藏过（winit 不知情），
-                // 显示必须同样走 Win32 SW_SHOW，否则 winit 会跳过 set_visible(true)
-                if hwnd != 0 {
-                    unsafe {
-                        let _ = ShowWindow(HWND(hwnd as *mut core::ffi::c_void), SW_SHOW);
-                    }
-                }
-                ctx.send_viewport_cmd(ViewportCommand::Focus);
-            } else {
-                ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(ViewportCommand::Focus);
-            }
+            // Visible 命令在帧渲染完成后才应用：显示瞬间 DWM 里的最后一帧就是
+            // 刚渲染好的遮罩画面；即便时序差一帧，透明 clear 也让空帧不可见。
+            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
             self.focus_until = Some(Instant::now() + Duration::from_millis(900));
             if hwnd != 0 {
                 unsafe {
