@@ -85,8 +85,8 @@ struct PinApp {
     /// 首帧绘制完成后才显示窗口（避免空窗/白帧闪现）
     shown: bool,
     hwnd: isize,
-    /// 已以 alpha=0 显形，等下一帧把不透明度拉回 255
-    alpha_pending: bool,
+    /// 显示后的帧计数：等到第 2 次 ui 调用（显示后首帧 swap 完成）再拉回不透明度 255
+    alpha_frames: u8,
 }
 
 impl PinApp {
@@ -125,7 +125,7 @@ impl PinApp {
             ocr_rx: None,
             shown: false,
             hwnd: 0,
-            alpha_pending: false,
+            alpha_frames: 0,
         }
     }
 
@@ -557,18 +557,21 @@ impl eframe::App for PinApp {
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
 
-        // 两阶段显形：先以 alpha=0 分层窗口显形（窗口存在但看不见），
-        // 下一帧首帧已渲染/swap 后再拉回 255，避免显示瞬间露出未就绪表面（黑闪）。
-        if self.alpha_pending && self.hwnd != 0 {
-            self.alpha_pending = false;
-            set_window_alpha(self.hwnd, 255);
+        // 三阶段显形：alpha=0 显示（透明）→ 显示后首帧渲染并 swap → 第 2 次 ui 再拉回 255。
+        if self.shown && self.alpha_frames < 2 && self.hwnd != 0 {
+            self.alpha_frames = self.alpha_frames.saturating_add(1);
+            if self.alpha_frames == 2 {
+                set_window_alpha(self.hwnd, 255);
+            } else {
+                ctx.request_repaint();
+            }
         }
         // 首帧内容已绘制（贴图纹理已上传）后再显示窗口，避免先出现空窗再出图的一闪
         if !self.shown {
             self.shown = true;
             if self.hwnd != 0 {
                 set_window_alpha(self.hwnd, 0);
-                self.alpha_pending = true;
+                self.alpha_frames = 0;
             }
             ctx.send_viewport_cmd(ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(ViewportCommand::Focus);

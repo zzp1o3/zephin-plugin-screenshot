@@ -292,7 +292,6 @@ pub fn run_overlay(mode: &str) -> i32 {
             .with_always_on_top()
             .with_resizable(false)
             .with_taskbar(false)
-            .with_transparent(true)
             .with_position(pos)
             .with_inner_size(size)
             .with_visible(false),
@@ -708,8 +707,8 @@ struct ShotApp {
     focus_until: Option<Instant>,
     /// 非绘制的测量用 egui Context（对齐/粘贴/碰撞测量）
     measure_ctx: Option<egui::Context>,
-    /// 分层窗口透明化已完成、等待下一帧把不透明度拉回 255
-    alpha_pending: bool,
+    /// 显示后的帧计数：等到第 2 次 ui 调用（显示后首帧 swap 完成）再拉回不透明度 255
+    alpha_frames: u8,
 }
 
 impl ShotApp {
@@ -849,7 +848,7 @@ impl ShotApp {
             hwnd_cache: 0,
             focus_until: None,
             measure_ctx: None,
-            alpha_pending: false,
+            alpha_frames: 0,
         };
         let mut app = app;
         app.load_toolbar_prefs();
@@ -4876,12 +4875,6 @@ impl ShotApp {
 }
 
 impl eframe::App for ShotApp {
-    // 覆盖层每帧都自行绘制整屏截图+遮罩；未绘制内容的空帧必须透明，
-    // 否则 eframe 的主题清屏色（浅色模式下接近白色）若在显示瞬间上屏就是一次白闪。
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        [0.0, 0.0, 0.0, 0.0]
-    }
-
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if self.measure_ctx.is_none() {
@@ -5304,20 +5297,25 @@ impl eframe::App for ShotApp {
             ctx.request_repaint();
         }
 
-        // 分层窗口 alpha 两阶段显形：
-        // ① 显示前把窗口设为 WS_EX_LAYERED + alpha=0（可见但完全透明）；
-        // ② 下一帧（首帧已渲染并完成 swap）再把 alpha 拉回 255。
-        // egui 的可见性命令在帧渲染+swap 之后才应用，但 DWM 首次合成新窗口时仍可能
-        // 先拿不到新表面（露出黑色），alpha=0 让这段过渡彻底不可见。
-        if self.alpha_pending && hwnd != 0 {
-            self.alpha_pending = false;
-            unsafe {
-                let _ = SetLayeredWindowAttributes(
-                    HWND(hwnd as *mut core::ffi::c_void),
-                    windows::Win32::Foundation::COLORREF(0),
-                    255,
-                    LWA_ALPHA,
-                );
+        // 分层窗口 alpha 三阶段显形（消除「显示瞬间黑帧」）：
+        // ① 显示前设 WS_EX_LAYERED + alpha=0：窗口可见但完全透明；
+        // ② ShowWindow 时系统/GL 才为窗口建立重定向表面（初始内容是黑），
+        //    所以必须等「显示之后的第一帧渲染并 swap 完成」才能把内容露出来；
+        // ③ 在显示后的第 2 次 ui 调用（此时上一帧已 swap）再把 alpha 拉回 255。
+        //    输出顺序：ui() → paint → swap → 处理 Visible 命令 → ShowWindow。
+        if self.shown && self.alpha_frames < 2 && hwnd != 0 {
+            self.alpha_frames = self.alpha_frames.saturating_add(1);
+            if self.alpha_frames == 2 {
+                unsafe {
+                    let _ = SetLayeredWindowAttributes(
+                        HWND(hwnd as *mut core::ffi::c_void),
+                        windows::Win32::Foundation::COLORREF(0),
+                        255,
+                        LWA_ALPHA,
+                    );
+                }
+            } else {
+                ctx.request_repaint();
             }
         }
         if !self.shown {
@@ -5335,7 +5333,7 @@ impl eframe::App for ShotApp {
                         LWA_ALPHA,
                     );
                 }
-                self.alpha_pending = true;
+                self.alpha_frames = 0;
             }
             ctx.send_viewport_cmd(ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(ViewportCommand::Focus);
