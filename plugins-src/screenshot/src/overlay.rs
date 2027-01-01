@@ -1391,7 +1391,9 @@ impl ShotApp {
         self.placed_window = false;
         self.first_frame = true;
         self.idle = true;
-        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        // 与上游一致：先把窗口立即藏掉（Win32 SW_HIDE 同步生效，DWM 直接移除该窗口图层，
+        // 后续任何复位帧都不会再上屏），再复位内容，避免复位后的全屏遮罩短暂上屏造成黑蒙版。
+        self.hide_window_now();
         self.warm_busy.store(false, Ordering::SeqCst);
         println!("idle");
         let _ = std::io::stdout().flush();
@@ -5625,8 +5627,19 @@ impl eframe::App for ShotApp {
         if !self.shown {
             // 窗口先隐藏渲染出第一帧（冻结截图已上传纹理），再显示，避免白/黑闪屏
             self.shown = true;
-            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-            ctx.send_viewport_cmd(ViewportCommand::Focus);
+            if self.warm {
+                // 预热模式待命时用 Win32 SW_HIDE 隐藏过（winit 不知情），
+                // 显示必须同样走 Win32 SW_SHOW，否则 winit 会跳过 set_visible(true)
+                if hwnd != 0 {
+                    unsafe {
+                        let _ = ShowWindow(HWND(hwnd as *mut core::ffi::c_void), SW_SHOW);
+                    }
+                }
+                ctx.send_viewport_cmd(ViewportCommand::Focus);
+            } else {
+                ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(ViewportCommand::Focus);
+            }
             self.focus_until = Some(Instant::now() + Duration::from_millis(900));
             if hwnd != 0 {
                 unsafe {
