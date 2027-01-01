@@ -16,7 +16,8 @@ mod smart;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -421,15 +422,25 @@ fn job_active_processes(job: windows::Win32::Foundation::HANDLE) -> u32 {
     if ok { info.ActiveProcesses } else { 0 }
 }
 
+/// 常驻预热覆盖层进程：stdin 写 `shot <mode>` 触发，stdout 收 `idle` 表示空闲。
+struct WarmProc {
+    child: Child,
+    stdin: Option<std::process::ChildStdin>,
+    /// 与覆盖层进程共享的忙碌标志（stdout `idle` 行复位）
+    busy: Arc<AtomicBool>,
+}
+
 struct Runner {
     settings: Settings,
     children: Vec<Child>,
+    warm: Option<WarmProc>,
     #[cfg(windows)]
     job: Option<windows::Win32::Foundation::HANDLE>,
 }
 
 impl Drop for Runner {
     fn drop(&mut self) {
+        self.kill_warm();
         #[cfg(windows)]
         if let Some(job) = self.job.take() {
             unsafe {
@@ -450,6 +461,7 @@ impl Runner {
         Self {
             settings,
             children: Vec::new(),
+            warm: None,
             #[cfg(windows)]
             job: create_kill_job(),
         }
@@ -461,9 +473,15 @@ impl Runner {
             Ok(None) => true,
             Err(_) => false,
         });
+        if let Some(w) = self.warm.as_mut() {
+            if matches!(w.child.try_wait(), Ok(Some(_)) | Err(_)) {
+                self.warm = None;
+            }
+        }
     }
 
     fn kill_children(&mut self) {
+        self.kill_warm();
         #[cfg(windows)]
         if let Some(job) = self.job.take() {
             // 子进程（含 overlay 再拉起的 --record/--scroll/--pin/ffmpeg）都在同一 Job 里，
@@ -492,22 +510,95 @@ impl Runner {
         self.children.clear();
     }
 
-    fn spawn_overlay(&mut self, mode: &str) -> Result<String, String> {
+    /// 启动常驻预热覆盖层进程（隐藏待命；不用 cloak、不搬窗）。
+    fn spawn_warm(&mut self) -> bool {
+        let Ok(exe) = std::env::current_exe() else {
+            return false;
+        };
+        let Ok(cfg_json) = self.shot_cfg_json() else {
+            return false;
+        };
+        let mut cmd = Command::new(exe);
+        cmd.arg("--overlay")
+            .arg("region")
+            .arg("--warm")
+            .env("ZEPHIN_SHOT_CFG", cfg_json)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let Ok(mut child) = cmd.spawn() else {
+            return false;
+        };
+        #[cfg(windows)]
+        if let Some(job) = self.job {
+            if !assign_child_to_job(job, &child) {
+                eprintln!("Zephin 截图: 无法将预热进程加入作业对象");
+            }
+        }
+        let stdin = child.stdin.take();
+        let busy = Arc::new(AtomicBool::new(false));
+        // stdout 监听：覆盖层每次回到待命打印 `idle`，这里同步忙碌状态
+        if let Some(stdout) = child.stdout.take() {
+            let busy_flag = busy.clone();
+            std::thread::spawn(move || {
+                use std::io::BufRead;
+                for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
+                    if line.trim() == "idle" {
+                        busy_flag.store(false, Ordering::SeqCst);
+                    }
+                }
+            });
+        }
+        self.warm = Some(WarmProc { child, stdin, busy });
+        true
+    }
+
+    fn ensure_warm(&mut self) {
         self.poll_children();
-        if !self.children.is_empty() {
-            return Ok("截图窗口已打开".into());
+        if self.warm.is_none() {
+            self.spawn_warm();
         }
-        #[cfg(windows)]
-        if mode == "record" && instance_active("Record") {
-            return Ok("录屏已在进行中".into());
+    }
+
+    fn kill_warm(&mut self) {
+        if let Some(mut w) = self.warm.take() {
+            drop(w.stdin.take());
+            let _ = w.child.kill();
+            let _ = w.child.wait();
         }
-        #[cfg(windows)]
-        if mode == "scroll" && instance_active("Scroll") {
-            return Ok("滚动截图已在进行中".into());
+    }
+
+    /// 把一次截图任务交给常驻预热进程；Err("busy")=上一张还没结束，其他=回退冷启动。
+    fn warm_shot(&mut self, mode: &str) -> Result<(), &'static str> {
+        self.ensure_warm();
+        let Some(w) = self.warm.as_mut() else {
+            return Err("dead");
+        };
+        if w.busy.load(Ordering::SeqCst) {
+            return Err("busy");
         }
-        let exe = std::env::current_exe().map_err(|e| format!("获取插件路径失败: {e}"))?;
+        let line = format!("shot {mode}\n");
+        let ok = match w.stdin.as_mut() {
+            Some(si) => si.write_all(line.as_bytes()).and_then(|_| si.flush()).is_ok(),
+            None => false,
+        };
+        if !ok {
+            self.kill_warm();
+            return Err("dead");
+        }
+        w.busy.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn shot_cfg_json(&self) -> Result<String, String> {
         let cfg = self.settings.shot_config();
-        let cfg_json = serde_json::to_string(&json!({
+        serde_json::to_string(&json!({
             "save_dir": cfg.save_dir,
             "auto_save": cfg.auto_save,
             "delay_secs": cfg.delay_secs,
@@ -522,7 +613,24 @@ impl Runner {
             "ocr_model": cfg.ocr_model,
             "shared_dir": cfg.shared_dir,
         }))
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())
+    }
+
+    fn spawn_overlay(&mut self, mode: &str) -> Result<String, String> {
+        self.poll_children();
+        if !self.children.is_empty() {
+            return Ok("截图窗口已打开".into());
+        }
+        #[cfg(windows)]
+        if mode == "record" && instance_active("Record") {
+            return Ok("录屏已在进行中".into());
+        }
+        #[cfg(windows)]
+        if mode == "scroll" && instance_active("Scroll") {
+            return Ok("滚动截图已在进行中".into());
+        }
+        let exe = std::env::current_exe().map_err(|e| format!("获取插件路径失败: {e}"))?;
+        let cfg_json = self.shot_cfg_json()?;
         let mut cmd = Command::new(exe);
         cmd.arg("--overlay")
             .arg(mode)
@@ -554,29 +662,33 @@ impl Runner {
         })
     }
 
+    /// 优先把任务交给常驻预热进程；预热不可用/已忙时回退冷启动。
+    fn warm_or_spawn(&mut self, mode: &str, ok_msg: &str) -> Value {
+        self.poll_children();
+        if !self.children.is_empty() {
+            return json!({ "ok": true, "message": "截图窗口已打开" });
+        }
+        match self.warm_shot(mode) {
+            Ok(()) => json!({ "ok": true, "message": ok_msg }),
+            Err("busy") => json!({ "ok": true, "message": "截图窗口已打开" }),
+            Err(_) => match self.spawn_overlay(mode) {
+                Ok(message) => json!({ "ok": true, "message": message }),
+                Err(err) => json!({ "ok": false, "message": err }),
+            },
+        }
+    }
+
     fn invoke(&mut self, command: &str, args: &Value) -> Value {
         match command {
-            "capture" => match self.spawn_overlay("region") {
-                Ok(message) => json!({ "ok": true, "message": message }),
-                Err(err) => json!({ "ok": false, "message": err }),
-            },
-            "capture_fullscreen" => match self.spawn_overlay("fullscreen") {
-                Ok(message) => json!({ "ok": true, "message": message }),
-                Err(err) => json!({ "ok": false, "message": err }),
-            },
+            "capture" => self.warm_or_spawn("region", "截图已启动，拖动选择区域"),
+            "capture_fullscreen" => self.warm_or_spawn("fullscreen", "整屏截图已启动"),
+            "capture_focused_window" => self.warm_or_spawn("focused", "聚焦窗口截图已启动"),
+            "capture_last_selection" => self.warm_or_spawn("last", "上次选区截图已启动"),
             "record" => match self.spawn_overlay("record") {
                 Ok(message) => json!({ "ok": true, "message": message }),
                 Err(err) => json!({ "ok": false, "message": err }),
             },
             "scroll_capture" => match self.spawn_overlay("scroll") {
-                Ok(message) => json!({ "ok": true, "message": message }),
-                Err(err) => json!({ "ok": false, "message": err }),
-            },
-            "capture_focused_window" => match self.spawn_overlay("focused") {
-                Ok(message) => json!({ "ok": true, "message": message }),
-                Err(err) => json!({ "ok": false, "message": err }),
-            },
-            "capture_last_selection" => match self.spawn_overlay("last") {
                 Ok(message) => json!({ "ok": true, "message": message }),
                 Err(err) => json!({ "ok": false, "message": err }),
             },
@@ -801,6 +913,8 @@ fn run_server() -> i32 {
                             runner.settings.data_dir = data_dir;
                             runner.settings.shared_dir = shared_dir;
                         }
+                        // 配置就绪后启动常驻预热覆盖层（隐藏待命，不用 cloak/不搬窗）
+                        runner.ensure_warm();
                         if has_id {
                             respond_result(
                                 &id,
@@ -832,6 +946,9 @@ fn run_server() -> i32 {
                             runner.settings.data_dir = data_dir;
                             runner.settings.shared_dir = shared_dir;
                         }
+                        // 配置变化：重启预热进程以带上新配置
+                        runner.kill_warm();
+                        runner.ensure_warm();
                         if has_id {
                             respond_result(&id, json!({ "ok": true }));
                         }
@@ -893,7 +1010,10 @@ fn main() {
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(String::as_str) {
-        Some("--overlay") => overlay::run_overlay(args.get(1).map(String::as_str).unwrap_or("region")),
+        Some("--overlay") => {
+            let warm = args.iter().any(|a| a == "--warm");
+            overlay::run_overlay(args.get(1).map(String::as_str).unwrap_or("region"), warm)
+        }
         Some("--pin") => pin::run_pin(&args[1..]),
         Some("--record") => recorder::run_record(&args[1..]),
         Some("--scroll") => scrollwin::run_scroll(&args[1..]),
