@@ -20,24 +20,19 @@ const BORDER_COLOR: (u8, u8, u8) = (105, 177, 255);
 /// 贴图外围蓝色边框宽度（2 物理像素，绘制在图片外侧）。
 const BORDER_WIDTH_PX: f32 = 2.0;
 
-/// 分层窗口显形：设置 WS_EX_LAYERED 并把不透明度设为 `alpha`（0=完全不可见，255=正常）。
-fn set_window_alpha(hwnd: isize, alpha: u8) {
+/// DWM cloak：cloak=true 时 DWM 不合成该窗口（看不见但仍可被 winit 管理/接收输入）。
+fn set_cloak(hwnd: isize, cloak: bool) {
     if hwnd == 0 {
         return;
     }
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GetWindowLongPtrW, LWA_ALPHA, SetLayeredWindowAttributes, SetWindowLongPtrW,
-        WS_EX_LAYERED,
-    };
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK};
     unsafe {
-        let h = windows::Win32::Foundation::HWND(hwnd as *mut core::ffi::c_void);
-        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
-        SetWindowLongPtrW(h, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
-        let _ = SetLayeredWindowAttributes(
-            h,
-            windows::Win32::Foundation::COLORREF(0),
-            alpha,
-            LWA_ALPHA,
+        let v: i32 = if cloak { 1 } else { 0 };
+        let _ = DwmSetWindowAttribute(
+            windows::Win32::Foundation::HWND(hwnd as *mut core::ffi::c_void),
+            DWMWA_CLOAK,
+            &v as *const i32 as *const core::ffi::c_void,
+            std::mem::size_of::<i32>() as u32,
         );
     }
 }
@@ -85,8 +80,8 @@ struct PinApp {
     /// 首帧绘制完成后才显示窗口（避免空窗/白帧闪现）
     shown: bool,
     hwnd: isize,
-    /// 显示后的帧计数：等到第 2 次 ui 调用（显示后首帧 swap 完成）再拉回不透明度 255
-    alpha_frames: u8,
+    /// 显示后的帧计数：等到第 2 次 ui 调用（显示后首帧 swap 完成）再取消 cloak
+    reveal_frames: u8,
 }
 
 impl PinApp {
@@ -125,7 +120,7 @@ impl PinApp {
             ocr_rx: None,
             shown: false,
             hwnd: 0,
-            alpha_frames: 0,
+            reveal_frames: 0,
         }
     }
 
@@ -557,21 +552,21 @@ impl eframe::App for PinApp {
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
 
-        // 三阶段显形：alpha=0 显示（透明）→ 显示后首帧渲染并 swap → 第 2 次 ui 再拉回 255。
-        if self.shown && self.alpha_frames < 2 && self.hwnd != 0 {
-            self.alpha_frames = self.alpha_frames.saturating_add(1);
-            if self.alpha_frames == 2 {
-                set_window_alpha(self.hwnd, 255);
+        // DWM cloak 两阶段：首帧先 cloak 显示（dwm 不合成），首帧 swap 完成后 uncloak。
+        if self.shown && self.reveal_frames < 2 && self.hwnd != 0 {
+            self.reveal_frames = self.reveal_frames.saturating_add(1);
+            if self.reveal_frames == 2 {
+                set_cloak(self.hwnd, false);
             } else {
                 ctx.request_repaint();
             }
         }
-        // 首帧内容已绘制（贴图纹理已上传）后再显示窗口，避免先出现空窗再出图的一闪
+        // 首帧内容已绘制（贴图纹理已上传）后再显示窗口
         if !self.shown {
             self.shown = true;
             if self.hwnd != 0 {
-                set_window_alpha(self.hwnd, 0);
-                self.alpha_frames = 0;
+                set_cloak(self.hwnd, true);
+                self.reveal_frames = 0;
             }
             ctx.send_viewport_cmd(ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(ViewportCommand::Focus);

@@ -19,9 +19,8 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-    LWA_ALPHA, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WS_EX_LAYERED,
+    GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, SetForegroundWindow,
+    SetWindowPos, ShowWindow, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
 };
 use zephin_ui::theme::{palette, shadow_card};
 use zephin_ui::widgets::{SoftButton, tilt_slider};
@@ -48,27 +47,41 @@ fn diag_log(cfg: &ShotConfig, msg: &str) {
     }
 }
 
-/// 读取窗口当前的分层/透明度/可见状态，用于诊断日志。
-fn alpha_state(hwnd: isize) -> String {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetLayeredWindowAttributes, IsWindowVisible, LAYERED_WINDOW_ATTRIBUTES_FLAGS,
-    };
+/// DWM cloak：让窗口对 DWM 完全不可见（不合成），但窗口仍是「可见」状态，
+/// 可正常被 winit 管理、正常接收输入。用于在首帧内容就绪前把窗口藏起来。
+fn set_cloak(hwnd: isize, cloak: bool) {
+    if hwnd == 0 {
+        return;
+    }
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK};
+    unsafe {
+        let v: i32 = if cloak { 1 } else { 0 };
+        let _ = DwmSetWindowAttribute(
+            HWND(hwnd as *mut core::ffi::c_void),
+            DWMWA_CLOAK,
+            &v as *const i32 as *const core::ffi::c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
+    }
+}
+
+/// 读取窗口当前 cloak / visible 状态（诊断日志）。
+fn cloak_state(hwnd: isize) -> String {
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAK};
     if hwnd == 0 {
         return "no-hwnd".into();
     }
     unsafe {
         let h = HWND(hwnd as *mut core::ffi::c_void);
-        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
-        let layered = (ex & WS_EX_LAYERED.0 as isize) != 0;
-        let mut alpha: u8 = 0;
-        let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
-        let got = GetLayeredWindowAttributes(h, None, Some(&mut alpha), Some(&mut flags));
-        let visible = IsWindowVisible(h).as_bool();
-        format!(
-            "layered={layered} alpha={alpha} flags={} get={} visible={visible}",
-            flags.0,
-            got.is_ok()
-        )
+        let mut v: i32 = -1;
+        let r = DwmGetWindowAttribute(
+            h,
+            DWMWA_CLOAK,
+            &mut v as *mut i32 as *mut core::ffi::c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
+        let vis = windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(h).as_bool();
+        format!("cloak={v} get={} visible={vis}", r.is_ok())
     }
 }
 
@@ -758,8 +771,8 @@ struct ShotApp {
     focus_until: Option<Instant>,
     /// 非绘制的测量用 egui Context（对齐/粘贴/碰撞测量）
     measure_ctx: Option<egui::Context>,
-    /// 显示后的帧计数：等到第 2 次 ui 调用（显示后首帧 swap 完成）再拉回不透明度 255
-    alpha_frames: u8,
+    /// 显示后的帧计数：等到第 2 次 ui 调用（显示后首帧 swap 完成）再取消 cloak
+    reveal_frames: u8,
     /// 诊断：ui 调用序号
     diag_frame: u32,
 }
@@ -768,7 +781,7 @@ impl ShotApp {
     /// 结束覆盖层：请求关闭视口；另起兜底线程，若 800ms 内进程仍未退出则强制结束，
     /// 避免残留进程让宿主误判「截图窗口仍打开」从而拒绝后续触发。
     fn close_shot(&mut self, ctx: &egui::Context) {
-        diag_log(&self.cfg, &format!("f{} close_shot ({})", self.diag_frame, alpha_state(self.hwnd_cache)));
+        diag_log(&self.cfg, &format!("f{} close_shot ({})", self.diag_frame, cloak_state(self.hwnd_cache)));
         std::thread::spawn(|| {
             std::thread::sleep(Duration::from_millis(800));
             std::process::exit(0);
@@ -902,7 +915,7 @@ impl ShotApp {
             hwnd_cache: 0,
             focus_until: None,
             measure_ctx: None,
-            alpha_frames: 0,
+            reveal_frames: 0,
             diag_frame: 0,
         };
         let mut app = app;
@@ -4941,7 +4954,7 @@ impl eframe::App for ShotApp {
             disable_dwm_transitions(hwnd);
             diag_log(
                 &self.cfg,
-                &format!("f{} hwnd={} first-frame {}", self.diag_frame, hwnd, alpha_state(hwnd)),
+                &format!("f{} hwnd={} first-frame {}", self.diag_frame, hwnd, cloak_state(hwnd)),
             );
         }
         self.hwnd_cache = hwnd;
@@ -5365,28 +5378,26 @@ impl eframe::App for ShotApp {
         //    所以必须等「显示之后的第一帧渲染并 swap 完成」才能把内容露出来；
         // ③ 在显示后的第 2 次 ui 调用（此时上一帧已 swap）再把 alpha 拉回 255。
         //    输出顺序：ui() → paint → swap → 处理 Visible 命令 → ShowWindow。
-        if self.shown && self.alpha_frames < 2 && hwnd != 0 {
-            self.alpha_frames = self.alpha_frames.saturating_add(1);
-            if self.alpha_frames == 2 {
-                unsafe {
-                    let r = SetLayeredWindowAttributes(
-                        HWND(hwnd as *mut core::ffi::c_void),
-                        windows::Win32::Foundation::COLORREF(0),
-                        255,
-                        LWA_ALPHA,
-                    );
-                    diag_log(
-                        &self.cfg,
-                        &format!(
-                            "f{} SET alpha255 ok={} -> {}",
-                            self.diag_frame,
-                            r.is_ok(),
-                            alpha_state(hwnd)
-                        ),
-                    );
-                }
+        // 呈现时序（DWM cloak 两阶段）：
+        // eframe 在「第一次渲染帧」结束的 post_rendering() 里会无条件 window.set_visible(true)，
+        // 而 winit 的 set_visible 会用内部 WindowFlags 重写 GWL_EXSTYLE（之前加的
+        // WS_EX_LAYERED/alpha 会被抹掉，实测日志已证实），且该调用发生在 swap_buffers 之前，
+        // 所以首次显示时 surface 还是空的黑帧。
+        // 改用 DWM cloak：首帧先 cloak（DWM 不合成该窗口），等首帧 swap 完成后 uncloak，
+        // 露出的第一眼就是已经渲染好的完整画面。
+        if self.shown && self.reveal_frames < 2 && hwnd != 0 {
+            self.reveal_frames = self.reveal_frames.saturating_add(1);
+            if self.reveal_frames == 2 {
+                set_cloak(hwnd, false);
+                diag_log(
+                    &self.cfg,
+                    &format!("f{} UNCLOAK -> {}", self.diag_frame, cloak_state(hwnd)),
+                );
             } else {
-                diag_log(&self.cfg, &format!("f{} wait-swap -> {}", self.diag_frame, alpha_state(hwnd)));
+                diag_log(
+                    &self.cfg,
+                    &format!("f{} wait-swap -> {}", self.diag_frame, cloak_state(hwnd)),
+                );
                 ctx.request_repaint();
             }
         }
@@ -5394,27 +5405,12 @@ impl eframe::App for ShotApp {
             // 窗口先隐藏渲染出第一帧（冻结截图已上传纹理），再显示，避免白/黑闪屏
             self.shown = true;
             if hwnd != 0 {
-                unsafe {
-                    let h = HWND(hwnd as *mut core::ffi::c_void);
-                    let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
-                    SetWindowLongPtrW(h, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
-                    let r = SetLayeredWindowAttributes(
-                        h,
-                        windows::Win32::Foundation::COLORREF(0),
-                        0,
-                        LWA_ALPHA,
-                    );
-                    diag_log(
-                        &self.cfg,
-                        &format!(
-                            "f{} ARM alpha0 ok={} -> {}",
-                            self.diag_frame,
-                            r.is_ok(),
-                            alpha_state(hwnd)
-                        ),
-                    );
-                }
-                self.alpha_frames = 0;
+                set_cloak(hwnd, true);
+                diag_log(
+                    &self.cfg,
+                    &format!("f{} CLOAK -> {}", self.diag_frame, cloak_state(hwnd)),
+                );
+                self.reveal_frames = 0;
             }
             ctx.send_viewport_cmd(ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(ViewportCommand::Focus);
