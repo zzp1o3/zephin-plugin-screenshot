@@ -118,26 +118,31 @@ fn start_screen_sampler(cfg: &ShotConfig, x: i32, y: i32) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    let x2 = (x - 900).max(4);
+    let y2 = (y - 500).max(4);
     std::thread::spawn(move || {
         use std::io::Write as _;
         let t0 = Instant::now();
-        let mut last: Option<(u8, u8, u8)> = None;
         let mut file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&path)
             .ok();
+        let mut last_pair: (Option<(u8, u8, u8)>, Option<(u8, u8, u8)>) = (None, None);
+        let mut last_log = Instant::now();
         loop {
-            let cur = screen_pixel_rgb(x, y);
-            if cur != last {
-                last = cur;
+            let a = screen_pixel_rgb(x, y);
+            let b = screen_pixel_rgb(x2, y2);
+            let pair = (a, b);
+            // 颜色变化立即记录；即使没变化也每 50ms 记一条，便于看出采样是否被阻塞
+            if pair != last_pair || last_log.elapsed().as_millis() >= 50 {
+                last_pair = pair;
+                last_log = Instant::now();
                 if let Some(f) = file.as_mut() {
                     let ts = chrono::Local::now().format("%H:%M:%S%.3f");
-                    let val = match cur {
-                        Some((r, g, b)) => format!("({r},{g},{b})"),
-                        None => "err".into(),
-                    };
-                    let _ = writeln!(f, "[{ts}] +{:4}ms px={val}", t0.elapsed().as_millis());
+                    let fa = match a { Some((r, g, b)) => format!("({r},{g},{b})"), None => "err".into() };
+                    let fb = match b { Some((r, g, b)) => format!("({r},{g},{b})"), None => "err".into() };
+                    let _ = writeln!(f, "[{ts}] +{:4}ms c={fa} b={fb}", t0.elapsed().as_millis());
                     let _ = f.flush();
                 }
             }
