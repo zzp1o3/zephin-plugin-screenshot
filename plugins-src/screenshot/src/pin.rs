@@ -10,6 +10,7 @@ use eframe::egui::{
     ViewportCommand,
 };
 use image::RgbaImage;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 const MIN_ZOOM_PCT: f32 = 10.0;
 const MAX_ZOOM_PCT: f32 = 500.0;
@@ -18,6 +19,23 @@ const MAX_ZOOM_PCT: f32 = 500.0;
 const BORDER_COLOR: (u8, u8, u8) = (105, 177, 255);
 /// 贴图外围蓝色边框宽度（2 物理像素，绘制在图片外侧）。
 const BORDER_WIDTH_PX: f32 = 2.0;
+
+/// 关闭窗口的 DWM 过渡动画（淡入淡出/缩放），避免贴图出现/关闭时闪一下。
+fn disable_dwm_transitions(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED};
+    unsafe {
+        let disabled: i32 = 1;
+        let _ = DwmSetWindowAttribute(
+            windows::Win32::Foundation::HWND(hwnd as *mut core::ffi::c_void),
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            &disabled as *const i32 as *const core::ffi::c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
+    }
+}
 
 struct PinApp {
     tex: egui::TextureHandle,
@@ -42,6 +60,9 @@ struct PinApp {
     data_dir: String,
     ocr_busy: bool,
     ocr_rx: Option<std::sync::mpsc::Receiver<Result<crate::ocr::OcrResult, String>>>,
+    /// 首帧绘制完成后才显示窗口（避免空窗/白帧闪现）
+    shown: bool,
+    hwnd: isize,
 }
 
 impl PinApp {
@@ -78,6 +99,8 @@ impl PinApp {
             data_dir,
             ocr_busy: false,
             ocr_rx: None,
+            shown: false,
+            hwnd: 0,
         }
     }
 
@@ -190,8 +213,16 @@ impl eframe::App for PinApp {
         [0.0, 0.0, 0.0, 0.0]
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if self.hwnd == 0 {
+            if let Ok(h) = frame.window_handle() {
+                if let RawWindowHandle::Win32(h) = h.as_raw() {
+                    self.hwnd = h.hwnd.get() as isize;
+                    disable_dwm_transitions(self.hwnd);
+                }
+            }
+        }
         self.poll_ocr(&ctx);
         let full = ui.max_rect();
         let dark = ui.visuals().dark_mode;
@@ -500,6 +531,14 @@ impl eframe::App for PinApp {
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
+
+        // 首帧内容已绘制（贴图纹理已上传）后再显示窗口，避免先出现空窗再出图的一闪
+        if !self.shown {
+            self.shown = true;
+            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+            ctx.request_repaint();
+        }
     }
 }
 
@@ -554,7 +593,8 @@ pub fn run_pin(args: &[String]) -> i32 {
             .with_taskbar(false)
             .with_position(pos)
             .with_inner_size(win_size)
-            .with_active(true),
+            .with_visible(false)
+            .with_active(false),
         ..Default::default()
     };
     let dark = zephin_ui::theme::system_prefers_dark();

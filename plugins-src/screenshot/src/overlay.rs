@@ -30,6 +30,24 @@ use crate::scroll::ScrollAxis;
 use crate::smart::SmartSelector;
 use crate::{ShotConfig, default_save_dir, expand_env};
 
+/// 关闭指定窗口的 DWM 过渡动画（淡入淡出/缩放变换），避免覆盖层与贴图显形、消失时
+/// 被系统动画拉出一闪。Windows 下 DWMWA_TRANSITIONS_FORCEDISABLED 对每个窗口生效。
+fn disable_dwm_transitions(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED};
+    unsafe {
+        let disabled: i32 = 1; // BOOL TRUE
+        let _ = DwmSetWindowAttribute(
+            HWND(hwnd as *mut core::ffi::c_void),
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            &disabled as *const i32 as *const core::ffi::c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
+    }
+}
+
 const TOOLBAR_W: f32 = 1040.0;
 const TOOLBAR_H_EST: f32 = 240.0;
 
@@ -273,6 +291,7 @@ pub fn run_overlay(mode: &str) -> i32 {
             .with_always_on_top()
             .with_resizable(false)
             .with_taskbar(false)
+            .with_transparent(true)
             .with_position(pos)
             .with_inner_size(size)
             .with_visible(false),
@@ -688,6 +707,22 @@ struct ShotApp {
     focus_until: Option<Instant>,
     /// 非绘制的测量用 egui Context（对齐/粘贴/碰撞测量）
     measure_ctx: Option<egui::Context>,
+}
+
+impl ShotApp {
+    /// 结束覆盖层：先用 Win32 同步隐藏窗口（DWM 立即移除图层，不产生关闭过渡/残帧），
+    /// 再请求关闭进程。
+    fn close_shot(&mut self, ctx: &egui::Context) {
+        if self.hwnd_cache != 0 {
+            unsafe {
+                let _ = ShowWindow(
+                    HWND(self.hwnd_cache as *mut core::ffi::c_void),
+                    SW_HIDE,
+                );
+            }
+        }
+        self.close_shot(&ctx);
+    }
 }
 
 impl ShotApp {
@@ -2376,7 +2411,7 @@ impl ShotApp {
         if self.pending_export.is_some() || self.frozen {
             // 冻结帧/等待导出期间其余快捷键失效，但始终允许 Esc 关闭窗口避免卡死。
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                ctx.send_viewport_cmd(ViewportCommand::Close);
+                self.close_shot(&ctx);
             }
             return;
         }
@@ -2407,10 +2442,10 @@ impl ShotApp {
         }
         if self.mode == OverlayMode::Record {
             if pressed(egui::Key::Escape) {
-                ctx.send_viewport_cmd(ViewportCommand::Close);
+                self.close_shot(&ctx);
             } else if pressed(egui::Key::Enter) && self.selection.is_some() {
                 match self.spawn_record(screen) {
-                    Ok(()) => ctx.send_viewport_cmd(ViewportCommand::Close),
+                    Ok(()) => self.close_shot(&ctx),
                     Err(err) => self.show_toast(err, true),
                 }
             }
@@ -2418,10 +2453,10 @@ impl ShotApp {
         }
         if self.mode == OverlayMode::Scroll {
             if pressed(egui::Key::Escape) {
-                ctx.send_viewport_cmd(ViewportCommand::Close);
+                self.close_shot(&ctx);
             } else if pressed(egui::Key::Enter) && self.selection.is_some() {
                 match self.spawn_scroll_proc(ctx, screen) {
-                    Ok(()) => ctx.send_viewport_cmd(ViewportCommand::Close),
+                    Ok(()) => self.close_shot(&ctx),
                     Err(err) => self.show_toast(err, true),
                 }
             }
@@ -2491,7 +2526,7 @@ impl ShotApp {
             } else if self.selected_ann.is_some() || !self.multi_sel.is_empty() {
                 self.clear_ann_selection();
             } else {
-                ctx.send_viewport_cmd(ViewportCommand::Close);
+                self.close_shot(&ctx);
             }
             return;
         }
@@ -3587,7 +3622,7 @@ impl ShotApp {
                         None
                     };
                     record_shot_history(&self.cfg, &cropped, saved.as_deref());
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                    self.close_shot(&ctx);
                     return;
                 }
                 Err(err) => Some(format!("复制失败：{err}")),
@@ -3595,7 +3630,7 @@ impl ShotApp {
             ExportKind::Save => match self.save_to_disk(&cropped) {
                 Ok(path) => {
                     record_shot_history(&self.cfg, &cropped, Some(&path));
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                    self.close_shot(&ctx);
                     return;
                 }
                 Err(err) => Some(format!("保存失败：{err}")),
@@ -3603,7 +3638,7 @@ impl ShotApp {
             ExportKind::Pin => match self.spawn_pin(&cropped, sel) {
                 Ok(()) => {
                     record_shot_history(&self.cfg, &cropped, None);
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                    self.close_shot(&ctx);
                     return;
                 }
                 Err(err) => Some(format!("固定失败：{err}")),
@@ -4577,18 +4612,18 @@ impl ShotApp {
         }
         if do_scroll {
             match self.spawn_scroll_proc(ctx, screen) {
-                Ok(()) => ctx.send_viewport_cmd(ViewportCommand::Close),
+                Ok(()) => self.close_shot(&ctx),
                 Err(err) => self.show_toast(err, true),
             }
         }
         if do_record {
             match self.spawn_record(screen) {
-                Ok(()) => ctx.send_viewport_cmd(ViewportCommand::Close),
+                Ok(()) => self.close_shot(&ctx),
                 Err(err) => self.show_toast(err, true),
             }
         }
         if do_cancel {
-            ctx.send_viewport_cmd(ViewportCommand::Close);
+            self.close_shot(&ctx);
         }
         if do_ocr && !self.ocr_busy {
             self.start_ocr(ctx, screen);
@@ -4679,18 +4714,18 @@ impl ShotApp {
         self.toolbar_rect = area.response.rect;
         if do_full {
             match self.spawn_record_fullscreen(screen) {
-                Ok(()) => ctx.send_viewport_cmd(ViewportCommand::Close),
+                Ok(()) => self.close_shot(&ctx),
                 Err(err) => self.show_toast(err, true),
             }
         }
         if do_record {
             match self.spawn_record(screen) {
-                Ok(()) => ctx.send_viewport_cmd(ViewportCommand::Close),
+                Ok(()) => self.close_shot(&ctx),
                 Err(err) => self.show_toast(err, true),
             }
         }
         if do_cancel {
-            ctx.send_viewport_cmd(ViewportCommand::Close);
+            self.close_shot(&ctx);
         }
     }
 
@@ -4791,12 +4826,12 @@ impl ShotApp {
         }
         if do_start {
             match self.spawn_scroll_proc(ctx, screen) {
-                Ok(()) => ctx.send_viewport_cmd(ViewportCommand::Close),
+                Ok(()) => self.close_shot(&ctx),
                 Err(err) => self.show_toast(err, true),
             }
         }
         if do_cancel {
-            ctx.send_viewport_cmd(ViewportCommand::Close);
+            self.close_shot(&ctx);
         }
     }
 
@@ -4841,12 +4876,21 @@ impl ShotApp {
 }
 
 impl eframe::App for ShotApp {
+    // 覆盖层每帧都自行绘制整屏截图+遮罩；未绘制内容的空帧必须透明，
+    // 否则 eframe 的主题清屏色（浅色模式下接近白色）若在显示瞬间上屏就是一次白闪。
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 0.0]
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if self.measure_ctx.is_none() {
             self.measure_ctx = Some(ctx.clone());
         }
         let hwnd = self.hwnd_cache_or_frame(frame);
+        if hwnd != 0 && self.hwnd_cache == 0 {
+            disable_dwm_transitions(hwnd);
+        }
         self.hwnd_cache = hwnd;
         let screen = ui.max_rect().intersect(Rect::from_min_size(Pos2::ZERO, ui.max_rect().size()));
         if screen.width() > 1.0 {
@@ -4876,11 +4920,6 @@ impl eframe::App for ShotApp {
                 return;
             }
         }
-        if self.first_frame {
-            self.first_frame = false;
-            ctx.send_viewport_cmd(ViewportCommand::Focus);
-        }
-
         if !self.laser.is_empty() {
             let now = Instant::now();
             self.laser.retain(|(_, t)| now.duration_since(*t).as_secs_f32() < 0.9);
