@@ -5,8 +5,6 @@
 //! 因此预览与导出（含文字、马赛克等）完全一致。
 
 use std::process::{Command, Stdio};
-use std::io::Write as _;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -21,8 +19,8 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
-    SetForegroundWindow, SetWindowPos, ShowWindow, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
+    GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, SetForegroundWindow, SetWindowPos,
+    ShowWindow, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
 };
 use zephin_ui::theme::{palette, shadow_card};
 use zephin_ui::widgets::{SoftButton, tilt_slider};
@@ -33,55 +31,6 @@ use crate::smart::SmartSelector;
 use crate::{ShotConfig, default_save_dir, expand_env};
 
 const TOOLBAR_W: f32 = 1040.0;
-/// 预热待命窗口停靠的屏幕外坐标（窗口保持 winit 可见，渲染/光标状态全程一致；不用 cloak）。
-const OFFSCREEN_X: i32 = -30000;
-const OFFSCREEN_Y: i32 = -30000;
-
-/// 预热链路诊断日志（写入 data_dir/logs/screenshot-warm.log，便于用户复现后定位）。
-fn warm_log(cfg: &ShotConfig, msg: &str) {
-    let dir = cfg.data_dir.trim();
-    if dir.is_empty() {
-        return;
-    }
-    let path = std::path::PathBuf::from(dir).join("logs").join("screenshot-warm.log");
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        use std::io::Write as _;
-        let _ = writeln!(f, "[{stamp}] {msg}");
-    }
-}
-
-/// 强制把窗口带到前台并取得键盘焦点（AttachThreadInput 技巧；绕过 Windows 前台锁定）。
-fn force_foreground(hwnd: isize) {
-    if hwnd == 0 {
-        return;
-    }
-        use windows::Win32::System::Threading::AttachThreadInput;
-        use windows::Win32::UI::Input::KeyboardAndMouse as kbm;
-        unsafe {
-        let target = HWND(hwnd as *mut core::ffi::c_void);
-        let fg = GetForegroundWindow();
-        let cur_tid = windows::Win32::System::Threading::GetCurrentThreadId();
-        let fg_tid = if fg.0.is_null() {
-            0
-        } else {
-            GetWindowThreadProcessId(fg, None)
-        };
-        let attached = fg_tid != 0
-            && fg_tid != cur_tid
-            && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
-        let _ = BringWindowToTop(target);
-        let _ = SetForegroundWindow(target);
-        let _ = kbm::SetFocus(Some(target));
-        if attached {
-            let _ = AttachThreadInput(cur_tid, fg_tid, false);
-        }
-        }
-    }
-
 const TOOLBAR_H_EST: f32 = 240.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -269,61 +218,48 @@ fn read_last_selection(cfg: &ShotConfig) -> Option<(i32, i32, i32, i32)> {
     ))
 }
 
-pub fn run_overlay(mode: &str, warm: bool) -> i32 {
+pub fn run_overlay(mode: &str) -> i32 {
     let cfg: ShotConfig = std::env::var("ZEPHIN_SHOT_CFG")
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
-    if !warm && cfg.delay_secs > 0.0 {
+    if cfg.delay_secs > 0.0 {
         std::thread::sleep(Duration::from_secs_f64(cfg.delay_secs.clamp(0.0, 30.0)));
     }
-    let focus_target = if !warm && mode == "focused" {
+    let focus_target = if mode == "focused" {
         foreground_focus_target()
     } else {
         None
     };
-    // 预热模式：不抓屏，按光标所在显示器把窗口建在屏幕外并保持 winit 可见待命
-    // （不用 DWM cloak；可见性状态全程一致，渲染循环与光标机制不受影响）。
-    let (origin, scale, image) = if warm {
-        match cursor_monitor_metrics() {
-            Some((o, s, _w, _h)) => (o, s, RgbaImage::new(1, 1)),
-            None => ((0, 0), 1.0, RgbaImage::new(1, 1)),
-        }
+    let last_point = if mode == "last" {
+        read_last_selection(&cfg).map(|(x, y, w, h)| (x + w / 2, y + h / 2))
     } else {
-        let last_point = if mode == "last" {
-            read_last_selection(&cfg).map(|(x, y, w, h)| (x + w / 2, y + h / 2))
-        } else {
-            None
-        };
-        let virtual_ok = matches!(mode, "region" | "fullscreen");
-        let captured = match (focus_target, last_point) {
-            (Some((x, y, w, h)), _) => capture_monitor_at_point(x + w / 2, y + h / 2),
-            (_, Some((cx, cy))) => capture_monitor_at_point(cx, cy),
-            _ if virtual_ok => match capture_virtual_desktop() {
-                Ok(v) => Ok(v),
-                Err(err) => {
-                    eprintln!("Zephin 截图: 虚拟桌面抓取失败，回退单屏: {err}");
-                    capture_monitor_under_cursor()
-                }
-            },
-            _ => capture_monitor_under_cursor(),
-        };
-        match captured {
-            Ok(v) => v,
+        None
+    };
+    let virtual_ok = matches!(mode, "region" | "fullscreen");
+    let captured = match (focus_target, last_point) {
+        (Some((x, y, w, h)), _) => capture_monitor_at_point(x + w / 2, y + h / 2),
+        (_, Some((cx, cy))) => capture_monitor_at_point(cx, cy),
+        _ if virtual_ok => match capture_virtual_desktop() {
+            Ok(v) => Ok(v),
             Err(err) => {
-                eprintln!("Zephin 截图: {err}");
-                return 2;
+                eprintln!("Zephin 截图: 虚拟桌面抓取失败，回退单屏: {err}");
+                capture_monitor_under_cursor()
             }
+        },
+        _ => capture_monitor_under_cursor(),
+    };
+    let (origin, scale, image) = match captured {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("Zephin 截图: {err}");
+            return 2;
         }
     };
     let iw = image.width() as f32;
     let ih = image.height() as f32;
-    let pos = if warm {
-        egui::pos2(OFFSCREEN_X as f32 / scale.max(0.1), OFFSCREEN_Y as f32 / scale.max(0.1))
-    } else {
-        egui::pos2(origin.0 as f32 / scale, origin.1 as f32 / scale)
-    };
-    let size = egui::vec2((iw / scale).max(1.0), (ih / scale).max(1.0));
+    let pos = egui::pos2(origin.0 as f32 / scale, origin.1 as f32 / scale);
+    let size = egui::vec2(iw / scale, ih / scale);
     let overlay_mode = match mode {
         "fullscreen" => OverlayMode::Fullscreen,
         "record" => OverlayMode::Record,
@@ -337,30 +273,18 @@ pub fn run_overlay(mode: &str, warm: bool) -> i32 {
             .with_always_on_top()
             .with_resizable(false)
             .with_taskbar(false)
-            .with_active(!warm)
             .with_position(pos)
             .with_inner_size(size)
-            .with_visible(!warm),
+            .with_visible(false),
         ..Default::default()
     };
     let dark = zephin_ui::theme::system_prefers_dark();
-    let warm_slot: Arc<Mutex<Option<WarmShot>>> = Arc::new(Mutex::new(None));
-    let warm_busy = Arc::new(AtomicBool::new(false));
     match eframe::run_native(
         "Zephin 截图",
         options,
         Box::new(move |cc| {
             zephin_ui::theme::apply_theme(&cc.egui_ctx, dark);
             zephin_ui::theme::install_fonts(&cc.egui_ctx);
-            if warm {
-                let rctx = cc.egui_ctx.clone();
-                let rslot = warm_slot.clone();
-                let rbusy = warm_busy.clone();
-                let rcfg = cfg.clone();
-                let _ = std::thread::Builder::new()
-                    .name("zephin-shot-stdin".into())
-                    .spawn(move || warm_shot_reader(rctx, rslot, rbusy, rcfg));
-            }
             let mut app = ShotApp::new(
                 &cc.egui_ctx,
                 image,
@@ -368,16 +292,11 @@ pub fn run_overlay(mode: &str, warm: bool) -> i32 {
                 scale,
                 cfg,
                 overlay_mode,
-                warm,
-                warm_slot,
-                warm_busy,
             );
-            if !warm {
-                if let Some(rect) = focus_target {
-                    app.apply_focus_rect(rect);
-                } else if mode == "last" {
-                    app.apply_last_selection();
-                }
+            if let Some(rect) = focus_target {
+                app.apply_focus_rect(rect);
+            } else if mode == "last" {
+                app.apply_last_selection();
             }
             Ok(Box::new(app))
         }),
@@ -387,157 +306,6 @@ pub fn run_overlay(mode: &str, warm: bool) -> i32 {
             eprintln!("Zephin 截图窗口启动失败: {err}");
             1
         }
-    }
-}
-
-/// 预热覆盖层的一次截图任务（stdin 触发线程写入，ui 线程取走）。
-struct WarmShot {
-    origin: (i32, i32),
-    scale: f32,
-    image: RgbaImage,
-    mode: OverlayMode,
-    focus_rect: Option<(i32, i32, i32, i32)>,
-    last: bool,
-}
-
-/// 预热模式的 stdin 触发线程：宿主写 `shot <mode>` 后立即抓屏（复用常驻 WGC 会话），
-/// 结果放入任务槽并唤醒 ui。待命窗口保持 winit 可见（停靠屏幕外），全程无 cloak。
-fn warm_shot_reader(
-    ctx: egui::Context,
-    slot: Arc<Mutex<Option<WarmShot>>>,
-    busy: Arc<AtomicBool>,
-    cfg: ShotConfig,
-) {
-    use std::io::BufRead;
-    let warm_cap = zephin_capture::WarmCapture::new().ok();
-    let stdin = std::io::stdin();
-    for line in stdin.lock().lines().map_while(Result::ok) {
-        let line = line.trim().to_string();
-        let Some(rest) = line.strip_prefix("shot") else {
-            continue;
-        };
-        let mode_s = rest.trim();
-        warm_log(&cfg, &format!("stdin shot {mode_s}"));
-        if busy.swap(true, Ordering::SeqCst) {
-            // 上一张还没结束：忽略本次触发
-            warm_log(&cfg, "busy, ignored");
-            continue;
-        }
-        if cfg.delay_secs > 0.0 {
-            std::thread::sleep(Duration::from_secs_f64(cfg.delay_secs.clamp(0.0, 30.0)));
-        }
-        // 聚焦窗口：必须在覆盖层显示前取前台窗口，矩形供预置选区
-        let focus_rect = if mode_s == "focused" {
-            foreground_focus_target()
-        } else {
-            None
-        };
-        let cap_point = focus_rect.map(|(x, y, w, h)| (x + w / 2, y + h / 2));
-        let last_point = if mode_s == "last" {
-            read_last_selection(&cfg).map(|(x, y, w, h)| (x + w / 2, y + h / 2))
-        } else {
-            None
-        };
-        let grab = |cx: i32, cy: i32| -> Result<((i32, i32), f32, RgbaImage), String> {
-            if let Some(wc) = warm_cap.as_ref() {
-                match wc.capture_at_point(cx, cy) {
-                    Ok(m) => {
-                        return Ok((m.origin, m.scale, RgbaImage::from_raw(m.width, m.height, m.rgba)
-                            .unwrap_or_else(|| RgbaImage::new(1, 1))));
-                    }
-                    Err(err) => {
-                        eprintln!("Zephin 截图: 预热捕获失败，回退单次抓取: {err}");
-                    }
-                }
-            }
-            capture_monitor_at_point(cx, cy)
-        };
-        let cap = if mode_s == "fullscreen" {
-            capture_virtual_desktop().or_else(|err| {
-                eprintln!("Zephin 截图: 虚拟桌面抓取失败，回退单屏: {err}");
-                match cap_point {
-                    Some((cx, cy)) => grab(cx, cy),
-                    _ => match warm_cap.as_ref() {
-                        Some(wc) => wc.capture_under_cursor().map(|m| {
-                            (m.origin, m.scale, RgbaImage::from_raw(m.width, m.height, m.rgba)
-                                .unwrap_or_else(|| RgbaImage::new(1, 1)))
-                        }),
-                        None => capture_monitor_under_cursor(),
-                    },
-                }
-            })
-        } else if let Some((cx, cy)) = cap_point.or(last_point) {
-            grab(cx, cy)
-        } else {
-            match warm_cap.as_ref() {
-                Some(wc) => wc.capture_under_cursor().map(|m| {
-                    (m.origin, m.scale, RgbaImage::from_raw(m.width, m.height, m.rgba)
-                        .unwrap_or_else(|| RgbaImage::new(1, 1)))
-                }),
-                None => capture_monitor_under_cursor(),
-            }
-        };
-        match cap {
-            Ok((origin, scale, image)) => {
-                let mode = match mode_s {
-                    "fullscreen" => OverlayMode::Fullscreen,
-                    "record" => OverlayMode::Record,
-                    "scroll" => OverlayMode::Scroll,
-                    _ => OverlayMode::Region,
-                };
-                if let Ok(mut g) = slot.lock() {
-                    *g = Some(WarmShot {
-                        origin,
-                        scale,
-                        image,
-                        mode,
-                        focus_rect,
-                        last: mode_s == "last",
-                    });
-                }
-                warm_log(&cfg, "captured, task queued");
-                ctx.request_repaint();
-            }
-            Err(err) => {
-                eprintln!("Zephin 截图: {err}");
-                warm_log(&cfg, &format!("capture failed: {err}"));
-                busy.store(false, Ordering::SeqCst);
-            }
-        }
-    }
-    // 宿主断开（stdin 关闭）→ 退出，避免留下孤儿进程
-    std::process::exit(0);
-}
-
-/// 光标所在显示器的物理矩形原点、DPI 缩放与物理尺寸（预热窗口启动定位用）。
-fn cursor_monitor_metrics() -> Option<((i32, i32), f32, u32, u32)> {
-    use windows::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
-    };
-    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-    unsafe {
-        let mut pt = windows::Win32::Foundation::POINT::default();
-        windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt).ok()?;
-        let hm = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-        if hm.0.is_null() {
-            return None;
-        }
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if !GetMonitorInfoW(hm, &mut info).as_bool() {
-            return None;
-        }
-        let mut dpi_x = 0u32;
-        let _ = GetDpiForMonitor(hm, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_x);
-        let scale = (dpi_x as f32 / 96.0).max(0.1);
-        Some((
-            (info.rcMonitor.left, info.rcMonitor.top),
-            scale,
-            (info.rcMonitor.right - info.rcMonitor.left) as u32,
-            (info.rcMonitor.bottom - info.rcMonitor.top) as u32,
-        ))
     }
 }
 
@@ -920,24 +688,6 @@ struct ShotApp {
     focus_until: Option<Instant>,
     /// 非绘制的测量用 egui Context（对齐/粘贴/碰撞测量）
     measure_ctx: Option<egui::Context>,
-    /// 常驻预热模式：完成一次截图后把窗口停回屏幕外（保持可见）而不是退出进程
-    warm: bool,
-    /// 预热待命状态（窗口停靠屏幕外，等待下一次 shot 触发）
-    idle: bool,
-    /// 预热触发任务槽（stdin 线程写入，ui 线程取走）
-    warm_slot: Arc<Mutex<Option<WarmShot>>>,
-    /// 与 stdin 线程共享的忙碌标志
-    warm_busy: Arc<AtomicBool>,
-    /// 待应用的预热任务（等待窗口按目标尺寸完成布局后渲染）
-    pending_shot: Option<WarmShot>,
-    /// Win32 层窗口当前物理矩形（屏幕外/屏幕内跟踪）
-    phys_win: Option<(i32, i32, i32, i32)>,
-    /// 下一次显形的目标物理矩形（屏幕内）
-    onscreen_geom: (i32, i32, i32, i32),
-    /// 已在屏幕外渲染好完整画面，下一帧搬回屏幕显示
-    reveal_pending: bool,
-    /// 截图前的系统前台窗口（完成时归还焦点）
-    prev_foreground: isize,
 }
 
 impl ShotApp {
@@ -948,9 +698,6 @@ impl ShotApp {
         scale: f32,
         cfg: ShotConfig,
         mode: OverlayMode,
-        warm: bool,
-        warm_slot: Arc<Mutex<Option<WarmShot>>>,
-        warm_busy: Arc<AtomicBool>,
     ) -> Self {
         let (w, h) = image.dimensions();
         let color_image = egui::ColorImage::from_rgba_unmultiplied(
@@ -1068,15 +815,6 @@ impl ShotApp {
             hwnd_cache: 0,
             focus_until: None,
             measure_ctx: None,
-            warm,
-            idle: warm,
-            warm_slot,
-            warm_busy,
-            pending_shot: None,
-            phys_win: None,
-            onscreen_geom: (OFFSCREEN_X, OFFSCREEN_Y, 1, 1),
-            reveal_pending: false,
-            prev_foreground: 0,
         };
         let mut app = app;
         app.load_toolbar_prefs();
@@ -1313,207 +1051,6 @@ impl ShotApp {
         } else {
             self.region_ops.push((rect, false));
         }
-    }
-
-    /// 应用预热任务：换图/换显示器/复位状态；本帧在屏幕外渲染完整画面，
-    /// 下一帧开头由 reveal 搬回屏幕显示（上游“先渲染帧再显示”的时序原则）。
-    fn apply_shot(&mut self, ctx: &egui::Context, hwnd: isize, shot: WarmShot) {
-        let image = shot.image;
-        let (w, h) = image.dimensions();
-        let color_image = egui::ColorImage::from_rgba_premultiplied(
-            [w as usize, h as usize],
-            image.as_raw(),
-        );
-        self.tex.set(color_image, egui::TextureOptions::LINEAR);
-        self.img = image;
-        self.origin = shot.origin;
-        self.scale = shot.scale;
-        self.view_scale = shot.scale;
-        self.mode = shot.mode;
-        let logical = egui::vec2(w as f32 / self.scale.max(0.1), h as f32 / self.scale.max(0.1));
-        self.windows = collect_windows(self.origin, self.scale, logical);
-        self.smart_mode = if self.mode == OverlayMode::Record {
-            SmartMode::Window
-        } else {
-            match self.cfg.smart_mode.as_str() {
-                "window" => SmartMode::Window,
-                "disabled" => SmartMode::Disabled,
-                _ => SmartMode::SubElement,
-            }
-        };
-        // 复位上一张截图残留的交互状态
-        self.selection = if self.mode == OverlayMode::Fullscreen {
-            Some(Rect::from_min_size(Pos2::ZERO, logical))
-        } else {
-            None
-        };
-        self.region_ops = self.selection.map(|r| vec![(r, true)]).unwrap_or_default();
-        self.sel_region_mode = None;
-        self.sel_drag = None;
-        self.sel_drag_current = Pos2::ZERO;
-        self.hover_window = None;
-        self.smart_candidates.clear();
-        self.smart_index = 0;
-        self.smart_anim = None;
-        self.smart_query_pos = None;
-        self.press_candidate = None;
-        self.record_window = None;
-        self.scroll_axis = ScrollAxis::Vertical;
-        self.wheel_accum = 0.0;
-        self.last_frame_at = Instant::now();
-        self.snap_x.clear();
-        self.snap_y.clear();
-        self.snap_guides.clear();
-        self.annotations.clear();
-        self.undo_stack.clear();
-        self.redo_stack.clear();
-        self.drawing = None;
-        self.editing = None;
-        self.edit_rect = Rect::NOTHING;
-        self.next_number = 1;
-        self.ann_drag = None;
-        self.ann_resize = None;
-        self.ann_node = None;
-        self.ann_rotate = None;
-        self.selected_ann = None;
-        self.multi_sel.clear();
-        self.group_drag = None;
-        self.ann_marquee = None;
-        self.ann_clipboard.clear();
-        self.laser.clear();
-        self.toolbar_rect = Rect::NOTHING;
-        self.tool_menu_open = None;
-        self.tool_menu_rect = Rect::NOTHING;
-        self.toast = None;
-        self.pending_export = None;
-        self.export_started = None;
-        self.shot_result = None;
-        self.shot_requested = false;
-        self.ocr_busy = false;
-        self.ocr_rx = None;
-        self.ocr_result = None;
-        self.ocr_text.clear();
-        self.ocr_panel = false;
-        self.quick_edit_active = None;
-        self.quick_focus = false;
-        self.opacity_edit_active = false;
-        self.frozen = false;
-        // 记录截图前的系统前台窗口，完成时归还焦点
-        unsafe {
-            let fg = GetForegroundWindow();
-            if !fg.0.is_null() && fg.0 as isize != hwnd {
-                self.prev_foreground = fg.0 as isize;
-            }
-        }
-        self.onscreen_geom = (self.origin.0, self.origin.1, w as i32, h as i32);
-        // 确保窗口停靠屏幕外：本帧渲染新内容并 swap，下一帧开头搬回屏幕显示
-        self.park_offscreen(hwnd);
-        self.reveal_pending = true;
-        warm_log(
-            &self.cfg,
-            &format!("apply shot {}x{} origin {:?}", w, h, self.origin),
-        );
-        if let Some(rect) = shot.focus_rect {
-            self.apply_focus_rect(rect);
-        }
-        if shot.last {
-            self.apply_last_selection();
-        }
-        ctx.request_repaint();
-    }
-
-    /// 把窗口停靠到屏幕外（保持 winit 可见状态，位置在可视区之外）。
-    fn park_offscreen(&mut self, hwnd: isize) {
-        if hwnd == 0 {
-            return;
-        }
-        let (w, h) = self.img.dimensions();
-        let target = (OFFSCREEN_X, OFFSCREEN_Y, w.max(1) as i32, h.max(1) as i32);
-        if self.phys_win != Some(target) {
-            unsafe {
-                let _ = SetWindowPos(
-                    HWND(hwnd as *mut core::ffi::c_void),
-                    None,
-                    target.0,
-                    target.1,
-                    target.2,
-                    target.3,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
-            }
-            self.phys_win = Some(target);
-        }
-    }
-
-    /// 完成一次截图：预热模式把窗口停回屏幕外待命，冷启动模式关闭进程。
-    fn close_or_idle(&mut self, ctx: &egui::Context) {
-        if self.warm {
-            self.enter_idle(ctx);
-        } else {
-            self.close_or_idle(&ctx);
-        }
-    }
-
-    /// 预热待命：先把窗口搬回屏幕外（同步生效，屏幕内图层瞬间消失），
-    /// 再复位内容，并归还焦点。窗口保持 winit 可见状态（不用 cloak、不 SW_HIDE）。
-    fn enter_idle(&mut self, ctx: &egui::Context) {
-        let hwnd = self.hwnd_cache;
-        if hwnd != 0 {
-            self.park_offscreen(hwnd);
-        }
-        self.annotations.clear();
-        self.undo_stack.clear();
-        self.redo_stack.clear();
-        self.selection = None;
-        self.region_ops.clear();
-        self.sel_region_mode = None;
-        self.sel_drag = None;
-        self.sel_drag_current = Pos2::ZERO;
-        self.drawing = None;
-        self.editing = None;
-        self.edit_rect = Rect::NOTHING;
-        self.ann_drag = None;
-        self.ann_resize = None;
-        self.ann_node = None;
-        self.ann_rotate = None;
-        self.selected_ann = None;
-        self.multi_sel.clear();
-        self.group_drag = None;
-        self.ann_marquee = None;
-        self.ann_clipboard.clear();
-        self.laser.clear();
-        self.toast = None;
-        self.pending_export = None;
-        self.export_started = None;
-        self.shot_result = None;
-        self.shot_requested = false;
-        self.ocr_busy = false;
-        self.ocr_rx = None;
-        self.ocr_result = None;
-        self.ocr_text.clear();
-        self.ocr_panel = false;
-        self.quick_edit_active = None;
-        self.quick_focus = false;
-        self.next_number = 1;
-        self.hover_window = None;
-        self.smart_candidates.clear();
-        self.smart_index = 0;
-        self.smart_anim = None;
-        self.toolbar_rect = Rect::NOTHING;
-        self.tool_menu_open = None;
-        self.tool_menu_rect = Rect::NOTHING;
-        self.opacity_edit_active = false;
-        self.frozen = false;
-        self.reveal_pending = false;
-        self.idle = true;
-        if self.prev_foreground != 0 && self.prev_foreground != hwnd {
-            force_foreground(self.prev_foreground);
-        }
-        self.prev_foreground = 0;
-        self.warm_busy.store(false, Ordering::SeqCst);
-        println!("idle");
-        let _ = std::io::stdout().flush();
-        warm_log(&self.cfg, "enter idle");
     }
 
     /// 把物理像素矩形（聚焦窗口）换算为逻辑坐标并预置为当前选区。
@@ -2839,7 +2376,7 @@ impl ShotApp {
         if self.pending_export.is_some() || self.frozen {
             // 冻结帧/等待导出期间其余快捷键失效，但始终允许 Esc 关闭窗口避免卡死。
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                self.close_or_idle(&ctx);
+                ctx.send_viewport_cmd(ViewportCommand::Close);
             }
             return;
         }
@@ -2870,10 +2407,10 @@ impl ShotApp {
         }
         if self.mode == OverlayMode::Record {
             if pressed(egui::Key::Escape) {
-                self.close_or_idle(&ctx);
+                ctx.send_viewport_cmd(ViewportCommand::Close);
             } else if pressed(egui::Key::Enter) && self.selection.is_some() {
                 match self.spawn_record(screen) {
-                    Ok(()) => self.close_or_idle(&ctx),
+                    Ok(()) => ctx.send_viewport_cmd(ViewportCommand::Close),
                     Err(err) => self.show_toast(err, true),
                 }
             }
@@ -2881,10 +2418,10 @@ impl ShotApp {
         }
         if self.mode == OverlayMode::Scroll {
             if pressed(egui::Key::Escape) {
-                self.close_or_idle(&ctx);
+                ctx.send_viewport_cmd(ViewportCommand::Close);
             } else if pressed(egui::Key::Enter) && self.selection.is_some() {
                 match self.spawn_scroll_proc(ctx, screen) {
-                    Ok(()) => self.close_or_idle(&ctx),
+                    Ok(()) => ctx.send_viewport_cmd(ViewportCommand::Close),
                     Err(err) => self.show_toast(err, true),
                 }
             }
@@ -2954,7 +2491,7 @@ impl ShotApp {
             } else if self.selected_ann.is_some() || !self.multi_sel.is_empty() {
                 self.clear_ann_selection();
             } else {
-                self.close_or_idle(&ctx);
+                ctx.send_viewport_cmd(ViewportCommand::Close);
             }
             return;
         }
@@ -3083,18 +2620,6 @@ impl ShotApp {
     fn handle_pointer(&mut self, ui: &mut egui::Ui, screen: Rect) {
         if self.frozen || self.ocr_panel {
             return;
-        }
-        // 右键取消截图（PixPin/微信等通行交互；工具栏上不响应以免误触）
-        if ui.ctx().input(|i| i.pointer.secondary_clicked()) {
-            let p = ui
-                .ctx()
-                .input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()));
-            let over_toolbar = p.map(|q| self.toolbar_rect.contains(q)).unwrap_or(false);
-            if !over_toolbar {
-                warm_log(&self.cfg, "right-click cancel");
-                self.close_or_idle(ui.ctx());
-                return;
-            }
         }
         // 指针位于任何 egui 浮层控件（工具栏、取色器弹窗、快捷输入框等）上时，
         // 不把事件透传给下方画布，避免拖动取色浮窗时误拖元素。
@@ -4062,7 +3587,7 @@ impl ShotApp {
                         None
                     };
                     record_shot_history(&self.cfg, &cropped, saved.as_deref());
-                    self.close_or_idle(&ctx);
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
                     return;
                 }
                 Err(err) => Some(format!("复制失败：{err}")),
@@ -4070,7 +3595,7 @@ impl ShotApp {
             ExportKind::Save => match self.save_to_disk(&cropped) {
                 Ok(path) => {
                     record_shot_history(&self.cfg, &cropped, Some(&path));
-                    self.close_or_idle(&ctx);
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
                     return;
                 }
                 Err(err) => Some(format!("保存失败：{err}")),
@@ -4078,7 +3603,7 @@ impl ShotApp {
             ExportKind::Pin => match self.spawn_pin(&cropped, sel) {
                 Ok(()) => {
                     record_shot_history(&self.cfg, &cropped, None);
-                    self.close_or_idle(&ctx);
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
                     return;
                 }
                 Err(err) => Some(format!("固定失败：{err}")),
@@ -5052,18 +4577,18 @@ impl ShotApp {
         }
         if do_scroll {
             match self.spawn_scroll_proc(ctx, screen) {
-                Ok(()) => self.close_or_idle(&ctx),
+                Ok(()) => ctx.send_viewport_cmd(ViewportCommand::Close),
                 Err(err) => self.show_toast(err, true),
             }
         }
         if do_record {
             match self.spawn_record(screen) {
-                Ok(()) => self.close_or_idle(&ctx),
+                Ok(()) => ctx.send_viewport_cmd(ViewportCommand::Close),
                 Err(err) => self.show_toast(err, true),
             }
         }
         if do_cancel {
-            self.close_or_idle(&ctx);
+            ctx.send_viewport_cmd(ViewportCommand::Close);
         }
         if do_ocr && !self.ocr_busy {
             self.start_ocr(ctx, screen);
@@ -5154,18 +4679,18 @@ impl ShotApp {
         self.toolbar_rect = area.response.rect;
         if do_full {
             match self.spawn_record_fullscreen(screen) {
-                Ok(()) => self.close_or_idle(&ctx),
+                Ok(()) => ctx.send_viewport_cmd(ViewportCommand::Close),
                 Err(err) => self.show_toast(err, true),
             }
         }
         if do_record {
             match self.spawn_record(screen) {
-                Ok(()) => self.close_or_idle(&ctx),
+                Ok(()) => ctx.send_viewport_cmd(ViewportCommand::Close),
                 Err(err) => self.show_toast(err, true),
             }
         }
         if do_cancel {
-            self.close_or_idle(&ctx);
+            ctx.send_viewport_cmd(ViewportCommand::Close);
         }
     }
 
@@ -5266,12 +4791,12 @@ impl ShotApp {
         }
         if do_start {
             match self.spawn_scroll_proc(ctx, screen) {
-                Ok(()) => self.close_or_idle(&ctx),
+                Ok(()) => ctx.send_viewport_cmd(ViewportCommand::Close),
                 Err(err) => self.show_toast(err, true),
             }
         }
         if do_cancel {
-            self.close_or_idle(&ctx);
+            ctx.send_viewport_cmd(ViewportCommand::Close);
         }
     }
 
@@ -5323,88 +4848,14 @@ impl eframe::App for ShotApp {
         }
         let hwnd = self.hwnd_cache_or_frame(frame);
         self.hwnd_cache = hwnd;
-        // ── 预热状态机（窗口停靠屏幕外且保持 winit 可见）──
-        if self.warm {
-            if self.reveal_pending {
-                // 上一帧已在屏幕外渲染好完整画面并完成 swap；现在搬回屏幕显示。
-                self.reveal_pending = false;
-                if hwnd != 0 {
-                    if self.phys_win.map(|p| p.0) == Some(OFFSCREEN_X) {
-                        unsafe {
-                            let _ = SetWindowPos(
-                                HWND(hwnd as *mut core::ffi::c_void),
-                                None,
-                                self.onscreen_geom.0,
-                                self.onscreen_geom.1,
-                                self.onscreen_geom.2,
-                                self.onscreen_geom.3,
-                                SWP_NOZORDER | SWP_NOACTIVATE,
-                            );
-                        }
-                        self.phys_win = Some(self.onscreen_geom);
-                    }
-                    force_foreground(hwnd);
-                }
-                warm_log(&self.cfg, "reveal onscreen");
-                self.focus_until = Some(Instant::now() + Duration::from_millis(900));
-            } else if self.idle {
-                let pending = self.warm_slot.lock().ok().and_then(|mut g| g.take());
-                match pending {
-                    Some(shot) => {
-                        self.idle = false;
-                        self.pending_shot = Some(shot);
-                    }
-                    None => {
-                        // 待命：不渲染、不请求重绘（窗口在屏幕外，用户不可见）
-                        return;
-                    }
-                }
-            }
-        }
         let screen = ui.max_rect().intersect(Rect::from_min_size(Pos2::ZERO, ui.max_rect().size()));
-        // ── 预热任务：先在屏幕外按目标尺寸调整窗口，等 eframe 应用新布局后渲染/搬回 ──
-        if self.warm && self.pending_shot.is_some() {
-            let shot = self.pending_shot.as_ref().unwrap();
-            let scale = shot.scale.max(0.25);
-            let want = egui::vec2(
-                shot.image.width() as f32 / scale,
-                shot.image.height() as f32 / scale,
-            );
-            let have = ui.max_rect().size();
-            if (have.x - want.x).abs() > 1.5 || (have.y - want.y).abs() > 1.5 {
-                let target = (
-                    OFFSCREEN_X,
-                    OFFSCREEN_Y,
-                    shot.image.width() as i32,
-                    shot.image.height() as i32,
-                );
-                if self.phys_win != Some(target) && hwnd != 0 {
-                    unsafe {
-                        let _ = SetWindowPos(
-                            HWND(hwnd as *mut core::ffi::c_void),
-                            None,
-                            target.0,
-                            target.1,
-                            target.2,
-                            target.3,
-                            SWP_NOZORDER | SWP_NOACTIVATE,
-                        );
-                    }
-                    self.phys_win = Some(target);
-                }
-                ctx.request_repaint_after(Duration::from_millis(4));
-                return;
-            }
-            let shot = self.pending_shot.take().unwrap();
-            self.apply_shot(&ctx, hwnd, shot);
-        }
         if screen.width() > 1.0 {
             let (iw, _) = self.img.dimensions();
             if iw > 0 {
                 self.view_scale = iw as f32 / screen.width();
             }
         }
-        if !self.warm && !self.placed_window && hwnd != 0 {
+        if !self.placed_window && hwnd != 0 {
             // 按物理像素把覆盖层精确铺满抓到的桌面范围（多显示器时为整个虚拟桌面）
             let (iw, ih) = self.img.dimensions();
             if iw > 4 && ih > 4 {
@@ -5814,7 +5265,7 @@ impl eframe::App for ShotApp {
             ctx.request_repaint();
         }
 
-        if !self.warm && !self.shown {
+        if !self.shown {
             // 窗口先隐藏渲染出第一帧（冻结截图已上传纹理），再显示，避免白/黑闪屏
             self.shown = true;
             ctx.send_viewport_cmd(ViewportCommand::Visible(true));
