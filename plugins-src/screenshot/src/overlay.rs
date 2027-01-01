@@ -21,8 +21,8 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, SetForegroundWindow, SetWindowPos,
-    ShowWindow, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
+    BringWindowToTop, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
+    SetForegroundWindow, SetWindowPos, ShowWindow, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
 };
 use zephin_ui::theme::{palette, shadow_card};
 use zephin_ui::widgets::{SoftButton, tilt_slider};
@@ -36,6 +36,52 @@ const TOOLBAR_W: f32 = 1040.0;
 /// 预热待命窗口停靠的屏幕外坐标（窗口保持 winit 可见，渲染/光标状态全程一致；不用 cloak）。
 const OFFSCREEN_X: i32 = -30000;
 const OFFSCREEN_Y: i32 = -30000;
+
+/// 预热链路诊断日志（写入 data_dir/logs/screenshot-warm.log，便于用户复现后定位）。
+fn warm_log(cfg: &ShotConfig, msg: &str) {
+    let dir = cfg.data_dir.trim();
+    if dir.is_empty() {
+        return;
+    }
+    let path = std::path::PathBuf::from(dir).join("logs").join("screenshot-warm.log");
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        use std::io::Write as _;
+        let _ = writeln!(f, "[{stamp}] {msg}");
+    }
+}
+
+/// 强制把窗口带到前台并取得键盘焦点（AttachThreadInput 技巧；绕过 Windows 前台锁定）。
+fn force_foreground(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+        use windows::Win32::System::Threading::AttachThreadInput;
+        use windows::Win32::UI::Input::KeyboardAndMouse as kbm;
+        unsafe {
+        let target = HWND(hwnd as *mut core::ffi::c_void);
+        let fg = GetForegroundWindow();
+        let cur_tid = windows::Win32::System::Threading::GetCurrentThreadId();
+        let fg_tid = if fg.0.is_null() {
+            0
+        } else {
+            GetWindowThreadProcessId(fg, None)
+        };
+        let attached = fg_tid != 0
+            && fg_tid != cur_tid
+            && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+        let _ = BringWindowToTop(target);
+        let _ = SetForegroundWindow(target);
+        let _ = kbm::SetFocus(Some(target));
+        if attached {
+            let _ = AttachThreadInput(cur_tid, fg_tid, false);
+        }
+        }
+    }
+
 const TOOLBAR_H_EST: f32 = 240.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -371,8 +417,10 @@ fn warm_shot_reader(
             continue;
         };
         let mode_s = rest.trim();
+        warm_log(&cfg, &format!("stdin shot {mode_s}"));
         if busy.swap(true, Ordering::SeqCst) {
             // 上一张还没结束：忽略本次触发
+            warm_log(&cfg, "busy, ignored");
             continue;
         }
         if cfg.delay_secs > 0.0 {
@@ -447,10 +495,12 @@ fn warm_shot_reader(
                         last: mode_s == "last",
                     });
                 }
+                warm_log(&cfg, "captured, task queued");
                 ctx.request_repaint();
             }
             Err(err) => {
                 eprintln!("Zephin 截图: {err}");
+                warm_log(&cfg, &format!("capture failed: {err}"));
                 busy.store(false, Ordering::SeqCst);
             }
         }
@@ -1359,6 +1409,10 @@ impl ShotApp {
         // 确保窗口停靠屏幕外：本帧渲染新内容并 swap，下一帧开头搬回屏幕显示
         self.park_offscreen(hwnd);
         self.reveal_pending = true;
+        warm_log(
+            &self.cfg,
+            &format!("apply shot {}x{} origin {:?}", w, h, self.origin),
+        );
         if let Some(rect) = shot.focus_rect {
             self.apply_focus_rect(rect);
         }
@@ -1453,14 +1507,13 @@ impl ShotApp {
         self.reveal_pending = false;
         self.idle = true;
         if self.prev_foreground != 0 && self.prev_foreground != hwnd {
-            unsafe {
-                let _ = SetForegroundWindow(HWND(self.prev_foreground as *mut core::ffi::c_void));
-            }
+            force_foreground(self.prev_foreground);
         }
         self.prev_foreground = 0;
         self.warm_busy.store(false, Ordering::SeqCst);
         println!("idle");
         let _ = std::io::stdout().flush();
+        warm_log(&self.cfg, "enter idle");
     }
 
     /// 把物理像素矩形（聚焦窗口）换算为逻辑坐标并预置为当前选区。
@@ -3030,6 +3083,18 @@ impl ShotApp {
     fn handle_pointer(&mut self, ui: &mut egui::Ui, screen: Rect) {
         if self.frozen || self.ocr_panel {
             return;
+        }
+        // 右键取消截图（PixPin/微信等通行交互；工具栏上不响应以免误触）
+        if ui.ctx().input(|i| i.pointer.secondary_clicked()) {
+            let p = ui
+                .ctx()
+                .input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()));
+            let over_toolbar = p.map(|q| self.toolbar_rect.contains(q)).unwrap_or(false);
+            if !over_toolbar {
+                warm_log(&self.cfg, "right-click cancel");
+                self.close_or_idle(ui.ctx());
+                return;
+            }
         }
         // 指针位于任何 egui 浮层控件（工具栏、取色器弹窗、快捷输入框等）上时，
         // 不把事件透传给下方画布，避免拖动取色浮窗时误拖元素。
@@ -5278,10 +5343,9 @@ impl eframe::App for ShotApp {
                         }
                         self.phys_win = Some(self.onscreen_geom);
                     }
-                    unsafe {
-                        let _ = SetForegroundWindow(HWND(hwnd as *mut core::ffi::c_void));
-                    }
+                    force_foreground(hwnd);
                 }
+                warm_log(&self.cfg, "reveal onscreen");
                 self.focus_until = Some(Instant::now() + Duration::from_millis(900));
             } else if self.idle {
                 let pending = self.warm_slot.lock().ok().and_then(|mut g| g.take());
