@@ -5116,7 +5116,11 @@ impl eframe::App for ShotApp {
         // 计算需要点亮（保持原亮度）的区域与需要重新压暗的减选区域
         let mut bright_regions: Vec<Rect> = Vec::new();
         let mut dim_regions: Vec<Rect> = Vec::new();
+        // 只有「已有选区 / 正在框选(有可见面积) / 导出冻结」时才整屏压暗选外区域；
+        // 刚按下快捷键、还没有选区时不压暗（否则屏幕会突然变暗一下 = 用户看到的“闪”）。
+        let mut dim_active = false;
         if self.frozen {
+            dim_active = true;
             for (r, add) in &self.region_ops {
                 if *add {
                     bright_regions.push(*r);
@@ -5129,23 +5133,28 @@ impl eframe::App for ShotApp {
                 .input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()))
                 .unwrap_or(*start);
             let preview = Rect::from_two_pos(*start, end).intersect(screen);
-            if let Some(add) = self.sel_region_mode {
-                for (r, is_add) in &self.region_ops {
-                    if *is_add {
-                        bright_regions.push(*r);
-                    } else {
-                        dim_regions.push(*r);
+            // 只是按下还没拖出面积时不压暗，避免单击瞬间整屏发黑
+            if preview.width() > 2.0 || preview.height() > 2.0 {
+                dim_active = true;
+                if let Some(add) = self.sel_region_mode {
+                    for (r, is_add) in &self.region_ops {
+                        if *is_add {
+                            bright_regions.push(*r);
+                        } else {
+                            dim_regions.push(*r);
+                        }
                     }
-                }
-                if add {
-                    bright_regions.push(preview);
+                    if add {
+                        bright_regions.push(preview);
+                    } else {
+                        dim_regions.push(preview);
+                    }
                 } else {
-                    dim_regions.push(preview);
+                    bright_regions.push(preview);
                 }
-            } else {
-                bright_regions.push(preview);
             }
         } else if self.selection.is_some() {
+            dim_active = true;
             if self.region_ops.is_empty() {
                 if let Some(sel) = self.selection {
                     bright_regions.push(sel);
@@ -5159,26 +5168,36 @@ impl eframe::App for ShotApp {
                     }
                 }
             }
-        } else if let Some(anim) = self.smart_anim {
-            bright_regions.push(anim);
         }
-        // 冻结帧期间保持选区外压暗，避免导出读帧时整屏突然变亮闪一下
-        painter.rect_filled(
-            screen,
-            egui::CornerRadius::ZERO,
-            Color32::from_black_alpha(104),
-        );
-        for region in &bright_regions {
-            painter
-                .with_clip_rect(*region)
-                .image(self.tex.id(), screen, full_uv, Color32::WHITE);
-        }
-        for region in &dim_regions {
+        if dim_active {
+            // 冻结帧期间保持选区外压暗，避免导出读帧时整屏突然变亮闪一下
             painter.rect_filled(
-                *region,
+                screen,
                 egui::CornerRadius::ZERO,
                 Color32::from_black_alpha(104),
             );
+            for region in &bright_regions {
+                painter
+                    .with_clip_rect(*region)
+                    .image(self.tex.id(), screen, full_uv, Color32::WHITE);
+            }
+            for region in &dim_regions {
+                painter.rect_filled(
+                    *region,
+                    egui::CornerRadius::ZERO,
+                    Color32::from_black_alpha(104),
+                );
+            }
+        } else if !self.frozen {
+            // 无选区：保持屏幕原亮度；自动选区候选只用细描边提示，不做“挖亮”避免亮度跳变
+            if let Some(anim) = self.smart_anim {
+                painter.rect_stroke(
+                    anim,
+                    egui::CornerRadius::same(2),
+                    Stroke::new(1.5, Color32::from_white_alpha(150)),
+                    StrokeKind::Inside,
+                );
+            }
         }
 
         // 标注（裁剪在选区内）
