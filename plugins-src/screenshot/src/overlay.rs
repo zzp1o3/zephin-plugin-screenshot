@@ -3741,7 +3741,7 @@ impl ShotApp {
         let Some(kind) = self.pending_export else {
             return;
         };
-        let cropped = crop_screenshot_regions(&shot, screen, sel, &self.region_ops);
+        let cropped = crop_screenshot_regions(&shot, screen, sel, &self.region_ops, self.scale);
         self.pending_export = None;
         self.export_started = None;
         self.shot_result = None;
@@ -5059,7 +5059,15 @@ impl eframe::App for ShotApp {
             );
         }
         self.hwnd_cache = hwnd;
-        let screen = ui.max_rect().intersect(Rect::from_min_size(Pos2::ZERO, ui.max_rect().size()));
+        // 画面坐标系使用「整张截图的逻辑尺寸」（图像像素 / DPI 缩放），而不是窗口实际尺寸：
+        // 窗口故意比显示器小 2px（2558×1598）来避开 Windows 全屏优化的 direct-flip 黑闪，
+        // 若把截图拉伸到窗口尺寸绘制，会被重采样而发虚。用整图逻辑尺寸绘制 → 纹理按
+        // 1:1 像素映射（2560×1600 物理），仅最外侧 2px 落在窗口外被裁掉，保持原始清晰度。
+        let screen = {
+            let (iw, ih) = self.img.dimensions();
+            let sc = self.scale.max(0.1);
+            Rect::from_min_size(Pos2::ZERO, egui::vec2(iw as f32 / sc, ih as f32 / sc))
+        };
         if screen.width() > 1.0 {
             let (iw, _) = self.img.dimensions();
             if iw > 0 {
@@ -5821,17 +5829,17 @@ fn collect_windows(origin: (i32, i32), scale: f32, logical: Vec2) -> Vec<WinRect
 }
 
 /// 从视口截图中按归一化选区裁剪出 RGBA 图像。
-fn crop_screenshot(shot: &egui::ColorImage, screen: Rect, sel: Rect) -> RgbaImage {
+fn crop_screenshot(shot: &egui::ColorImage, screen: Rect, sel: Rect, scale: f32) -> RgbaImage {
     let size = shot.resolution();
     let (sw, sh) = (size[0].max(1), size[1].max(1));
-    let nx0 = (sel.left() - screen.left()) / screen.width().max(1.0);
-    let ny0 = (sel.top() - screen.top()) / screen.height().max(1.0);
-    let nx1 = (sel.right() - screen.left()) / screen.width().max(1.0);
-    let ny1 = (sel.bottom() - screen.top()) / screen.height().max(1.0);
-    let x0 = (nx0.clamp(0.0, 1.0) * sw as f32).round().clamp(0.0, (sw - 1) as f32) as u32;
-    let y0 = (ny0.clamp(0.0, 1.0) * sh as f32).round().clamp(0.0, (sh - 1) as f32) as u32;
-    let x1 = (nx1.clamp(0.0, 1.0) * sw as f32).round().clamp((x0 + 1) as f32, sw as f32) as u32;
-    let y1 = (ny1.clamp(0.0, 1.0) * sh as f32).round().clamp((y0 + 1) as f32, sh as f32) as u32;
+    let _ = screen;
+    // 选区是"整图逻辑坐标"，帧缓冲像素 = 逻辑坐标 × scale（窗口比显示器小 2px，帧缓冲
+    // 最多只有 (iw-2)×(ih-2) 像素，因此坐标再被夹到帧缓冲范围内）。
+    let sc = scale.max(0.1);
+    let x0 = (sel.left() * sc).round().clamp(0.0, (sw - 1) as f32) as u32;
+    let y0 = (sel.top() * sc).round().clamp(0.0, (sh - 1) as f32) as u32;
+    let x1 = (sel.right() * sc).round().clamp((x0 + 1) as f32, sw as f32) as u32;
+    let y1 = (sel.bottom() * sc).round().clamp((y0 + 1) as f32, sh as f32) as u32;
     let (w, h) = (x1 - x0, y1 - y0);
     let mut out = RgbaImage::new(w, h);
     for y in 0..h {
@@ -5907,8 +5915,9 @@ fn crop_screenshot_regions(
     screen: Rect,
     sel: Rect,
     region_ops: &[(Rect, bool)],
+    scale: f32,
 ) -> RgbaImage {
-    let mut out = crop_screenshot(shot, screen, sel);
+    let mut out = crop_screenshot(shot, screen, sel, scale);
     if region_ops.iter().all(|(_, add)| *add) && region_ops.len() <= 1 {
         return out;
     }
